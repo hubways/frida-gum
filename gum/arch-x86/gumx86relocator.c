@@ -36,7 +36,7 @@ static gboolean gum_x86_relocator_rewrite_conditional_branch (
 static gboolean gum_x86_relocator_rewrite_if_rip_relative (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
 
-static gboolean gum_x86_call_is_to_next_instruction (cs_insn * insn);
+static gboolean gum_x86_branch_is_to_next_instruction (cs_insn * insn);
 static gboolean gum_x86_call_try_parse_get_pc_thunk (cs_insn * insn,
     GumCpuType cpu_type, GumX86Reg * pc_reg);
 
@@ -195,12 +195,19 @@ gum_x86_relocator_read_one (GumX86Relocator * self,
 
   switch (insn->id)
   {
+    case X86_INS_LOOP:
+    case X86_INS_LOOPE:
+    case X86_INS_LOOPNE:
     case X86_INS_JECXZ:
     case X86_INS_JRCXZ:
       self->eob = TRUE;
       break;
 
     case X86_INS_JMP:
+      self->eob = TRUE;
+      self->eoi = !gum_x86_branch_is_to_next_instruction (insn);
+      break;
+
     case X86_INS_RET:
     case X86_INS_RETF:
       self->eob = TRUE;
@@ -208,7 +215,7 @@ gum_x86_relocator_read_one (GumX86Relocator * self,
       break;
 
     case X86_INS_CALL:
-      self->eob = !gum_x86_call_is_to_next_instruction (insn) &&
+      self->eob = !gum_x86_branch_is_to_next_instruction (insn) &&
           !gum_x86_call_try_parse_get_pc_thunk (insn, self->output->target_cpu,
               NULL);
       self->eoi = FALSE;
@@ -315,6 +322,9 @@ gum_x86_relocator_write_one_instruction (GumX86Relocator * self)
       rewritten = gum_x86_relocator_rewrite_unconditional_branch (self, &ctx);
       break;
 
+    case X86_INS_LOOP:
+    case X86_INS_LOOPE:
+    case X86_INS_LOOPNE:
     case X86_INS_JECXZ:
     case X86_INS_JRCXZ:
       rewritten = gum_x86_relocator_rewrite_conditional_branch (self, &ctx);
@@ -508,7 +518,7 @@ gum_x86_relocator_rewrite_unconditional_branch (GumX86Relocator * self,
   {
     GumX86Reg pc_reg;
 
-    if (gum_x86_call_is_to_next_instruction (insn))
+    if (gum_x86_branch_is_to_next_instruction (insn))
     {
       if (cw->target_cpu == GUM_CPU_AMD64)
       {
@@ -529,6 +539,10 @@ gum_x86_relocator_rewrite_unconditional_branch (GumX86Relocator * self,
       gum_x86_writer_put_mov_reg_u32 (cw, pc_reg, ctx->pc);
       return TRUE;
     }
+  }
+  else if (gum_x86_branch_is_to_next_instruction (insn))
+  {
+    return TRUE;
   }
 
   if (op->type == X86_OP_IMM)
@@ -568,10 +582,23 @@ gum_x86_relocator_rewrite_conditional_branch (GumX86Relocator * self,
                                               GumCodeGenCtx * ctx)
 {
   cs_x86_op * op = &ctx->insn->detail->x86.operands[0];
+  gboolean is_short_only;
+  gboolean has_addr_size_prefix;
+
+  is_short_only =
+      ctx->insn->id == X86_INS_LOOP || ctx->insn->id == X86_INS_LOOPE ||
+      ctx->insn->id == X86_INS_LOOPNE ||
+      ctx->insn->id == X86_INS_JECXZ || ctx->insn->id == X86_INS_JRCXZ;
+
+  has_addr_size_prefix =
+      is_short_only && ctx->insn->detail->x86.prefix[3] == X86_PREFIX_ADDRSIZE;
 
   if (op->type == X86_OP_IMM)
   {
     GumAddress target = op->imm;
+
+    if (has_addr_size_prefix)
+      gum_x86_writer_put_u8 (ctx->code_writer, X86_PREFIX_ADDRSIZE);
 
     if (target >= self->input_pc - (self->input_cur - self->input_start) &&
         target < self->input_pc)
@@ -579,7 +606,7 @@ gum_x86_relocator_rewrite_conditional_branch (GumX86Relocator * self,
       gum_x86_writer_put_jcc_short_label (ctx->code_writer, ctx->insn->id,
           GSIZE_TO_POINTER (target), GUM_NO_HINT);
     }
-    else if (ctx->insn->id == X86_INS_JECXZ || ctx->insn->id == X86_INS_JRCXZ ||
+    else if (is_short_only ||
         !gum_x86_writer_put_jcc_near (ctx->code_writer, ctx->insn->id,
           GSIZE_TO_POINTER (target), GUM_NO_HINT))
     {
@@ -784,7 +811,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
 }
 
 static gboolean
-gum_x86_call_is_to_next_instruction (cs_insn * insn)
+gum_x86_branch_is_to_next_instruction (cs_insn * insn)
 {
   cs_x86_op * op = &insn->detail->x86.operands[0];
 
