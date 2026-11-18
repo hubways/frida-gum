@@ -32,6 +32,7 @@ typedef struct _GumEmitInitOffsetsContext GumEmitInitOffsetsContext;
 typedef struct _GumEmitTermPointersContext GumEmitTermPointersContext;
 
 typedef struct _GumExportsTrieForeachContext GumExportsTrieForeachContext;
+typedef struct _GumExportsTrieCursor GumExportsTrieCursor;
 typedef struct _GumPageAllocation GumPageAllocation;
 
 enum
@@ -112,6 +113,13 @@ struct _GumExportsTrieForeachContext
   const guint8 * exports_end;
 };
 
+struct _GumExportsTrieCursor
+{
+  const guint8 * next_child;
+  guint remaining_children;
+  gsize prefix_length;
+};
+
 struct _GumPageAllocation
 {
   GumMemoryRange range;
@@ -153,14 +161,32 @@ static gboolean gum_macho_module_can_load (GumMachoModule * self,
     GumMachoCpuType cpu_type, GumMachoCpuSubtype cpu_subtype);
 static gboolean gum_macho_module_take_image (GumMachoModule * self,
     GumMachoModuleImage * image, GError ** error);
+static gboolean gum_macho_module_check_load_commands (
+    const GumMachoModuleImage * image);
+static gboolean gum_macho_module_check_load_command (
+    const GumLoadCommand * lc);
+static gboolean gum_macho_module_check_segment (const GumLoadCommand * lc);
+static gboolean gum_macho_module_check_string (const GumLoadCommand * lc,
+    guint32 offset);
 static gboolean gum_macho_module_get_header_offset_size (
     GumMachoModule * self, gpointer data, gsize data_size, gsize * out_offset,
     gsize * out_size, GError ** error);
+static void gum_macho_module_image_resolve_linkedit_range (
+    const GumMachoModuleImage * image, guint32 offset, guint32 size,
+    const guint8 ** start, const guint8 ** end);
+static gboolean gum_macho_module_image_has_linkedit_range (
+    const GumMachoModuleImage * image, guint64 offset, guint64 size);
 static void gum_macho_module_read_and_assign (GumMachoModule * self,
     GumAddress address, gsize size, const guint8 ** start, const guint8 ** end,
     gpointer * malloc_data);
+static const gchar * gum_macho_string_table_lookup (const guint8 * strings,
+    gsize size, guint32 offset);
 static gboolean gum_find_linkedit (const guint8 * module, gsize module_size,
     GumAddress * linkedit);
+static gboolean gum_macho_module_section_data_is_valid (
+    GumMachoModule * self, const GumMachoSectionDetails * details);
+static gboolean gum_macho_module_image_has_linkedit_data (
+    const GumMachoModuleImage * image, const GumLinkeditDataCommand * data);
 static gboolean gum_add_text_range_if_text_section (
     const GumMachoSectionDetails * details, gpointer user_data);
 static gboolean gum_section_flags_indicate_text_section (guint32 flags);
@@ -174,12 +200,23 @@ static gboolean gum_exports_trie_foreach (const guint8 * exports,
 static gboolean gum_exports_trie_foreach_with_prefix (const guint8 * exports,
     const guint8 * exports_end, const gchar * prefix,
     GumFoundMachoExportFunc func, gpointer user_data);
-static gboolean gum_exports_trie_traverse (const guint8 * p,
+static gboolean gum_exports_trie_traverse (const guint8 * root,
     GumExportsTrieForeachContext * ctx);
+static gboolean gum_exports_trie_visit (const guint8 * node,
+    GumExportsTrieForeachContext * ctx, GHashTable * visited,
+    GumExportsTrieCursor * cursor, gboolean * carry_on);
+static gboolean gum_exports_trie_read_node (const guint8 * node,
+    const guint8 * exports_end, const guint8 ** terminal,
+    const guint8 ** terminal_end, guint8 * child_count,
+    const guint8 ** children);
+static gboolean gum_exports_trie_read_edge (const guint8 ** p,
+    const guint8 * exports_end, const gchar ** edge, gsize * length);
+static const guint8 * gum_exports_trie_read_child (const guint8 ** p,
+    const guint8 * exports, const guint8 * exports_end);
 
-static void gum_macho_export_details_init_from_node (
-    GumMachoExportDetails * details, const gchar * name, const guint8 * node,
-    const guint8 * exports_end);
+static gboolean gum_macho_export_details_init_from_node (
+    GumMachoExportDetails * details, const gchar * name,
+    const guint8 * terminal, const guint8 * terminal_end);
 
 static void gum_macho_module_enumerate_chained_binds (GumMachoModule * self,
     GumFoundMachoBindFunc func, gpointer user_data);
@@ -877,6 +914,7 @@ gum_macho_module_enumerate_symbols (GumMachoModule * self,
   GumMachoModuleImage * image;
   const GumSymtabCommand * symtab;
   GumAddress slide;
+  gsize symbol_size;
   const guint8 * symbols, * strings;
   gpointer symbols_malloc_data = NULL;
   gpointer strings_malloc_data = NULL;
@@ -896,23 +934,33 @@ gum_macho_module_enumerate_symbols (GumMachoModule * self,
 
   slide = gum_macho_module_get_slide (self);
 
+  symbol_size = (self->pointer_size == 8)
+      ? sizeof (GumNList64)
+      : sizeof (GumNList32);
+
   if (image->linkedit != NULL)
   {
+    if (!gum_macho_module_image_has_linkedit_range (image, symtab->symoff,
+        (guint64) symtab->nsyms * symbol_size))
+    {
+      goto beach;
+    }
+    if (!gum_macho_module_image_has_linkedit_range (image, symtab->stroff,
+        symtab->strsize))
+    {
+      goto beach;
+    }
+
     symbols = (guint8 *) image->linkedit + symtab->symoff;
     strings = (guint8 *) image->linkedit + symtab->stroff;
   }
   else
   {
     GumAddress linkedit;
-    gsize symbol_size;
 
     if (!gum_find_linkedit (image->data, image->size, &linkedit))
       goto beach;
     linkedit += slide;
-
-    symbol_size = (self->pointer_size == 8)
-        ? sizeof (GumNList64)
-        : sizeof (GumNList32);
 
     gum_macho_module_read_and_assign (self, linkedit + symtab->symoff,
         symtab->nsyms * symbol_size, &symbols, NULL, &symbols_malloc_data);
@@ -925,6 +973,7 @@ gum_macho_module_enumerate_symbols (GumMachoModule * self,
   for (symbol_index = 0; symbol_index != symtab->nsyms; symbol_index++)
   {
     GumMachoSymbolDetails details;
+    guint32 name_offset;
     gboolean carry_on;
 
     if (self->pointer_size == 8)
@@ -933,7 +982,7 @@ gum_macho_module_enumerate_symbols (GumMachoModule * self,
 
       symbol = (GumNList64 *) (symbols + (symbol_index * sizeof (GumNList64)));
 
-      details.name = (const gchar *) (strings + symbol->n_strx);
+      name_offset = symbol->n_strx;
       details.address = (symbol->n_value != 0) ? symbol->n_value + slide : 0;
 
       details.type = symbol->n_type;
@@ -946,13 +995,18 @@ gum_macho_module_enumerate_symbols (GumMachoModule * self,
 
       symbol = (GumNList32 *) (symbols + (symbol_index * sizeof (GumNList32)));
 
-      details.name = (const gchar *) (strings + symbol->n_strx);
+      name_offset = symbol->n_strx;
       details.address = (symbol->n_value != 0) ? symbol->n_value + slide : 0;
 
       details.type = symbol->n_type;
       details.section = symbol->n_sect;
       details.description = symbol->n_desc;
     }
+
+    details.name =
+        gum_macho_string_table_lookup (strings, symtab->strsize, name_offset);
+    if (details.name == NULL)
+      continue;
 
     carry_on = func (&details, user_data);
     if (!carry_on)
@@ -962,6 +1016,23 @@ gum_macho_module_enumerate_symbols (GumMachoModule * self,
 beach:
   g_free (strings_malloc_data);
   g_free (symbols_malloc_data);
+}
+
+static const gchar *
+gum_macho_string_table_lookup (const guint8 * strings,
+                               gsize size,
+                               guint32 offset)
+{
+  const gchar * str;
+
+  if (offset >= size)
+    return NULL;
+
+  str = (const gchar *) strings + offset;
+  if (memchr (str, '\0', size - offset) == NULL)
+    return NULL;
+
+  return str;
 }
 
 GumAddress
@@ -1072,12 +1143,37 @@ gum_macho_module_enumerate_sections (GumMachoModule * self,
           details.flags = s->flags;
         }
 
+        if (!gum_macho_module_section_data_is_valid (self, &details))
+          continue;
+
         if (!func (&details, user_data))
           return;
       }
     }
 
     command = (const guint8 *) command + lc->cmdsize;
+  }
+}
+
+static gboolean
+gum_macho_module_section_data_is_valid (GumMachoModule * self,
+                                        const GumMachoSectionDetails * details)
+{
+  const GumMachoModuleImage * image = self->image;
+  gboolean is_file_backed = image->bytes != NULL;
+
+  if (!is_file_backed)
+    return TRUE;
+
+  switch (details->flags & GUM_SECTION_TYPE_MASK)
+  {
+    case GUM_S_ZEROFILL:
+    case GUM_S_GB_ZEROFILL:
+    case GUM_S_THREAD_LOCAL_ZEROFILL:
+      return TRUE;
+    default:
+      return details->file_offset <= image->size &&
+          details->size <= image->size - details->file_offset;
   }
 }
 
@@ -1141,7 +1237,8 @@ gum_macho_module_enumerate_chained_fixups (
   {
     const GumLoadCommand * lc = command;
 
-    if (lc->cmd == GUM_LC_DYLD_CHAINED_FIXUPS)
+    if (lc->cmd == GUM_LC_DYLD_CHAINED_FIXUPS &&
+        gum_macho_module_image_has_linkedit_data (image, command))
     {
       const GumLinkeditDataCommand * fixups = command;
       GumAddress linkedit;
@@ -1162,6 +1259,17 @@ gum_macho_module_enumerate_chained_fixups (
 
     command = (const guint8 *) command + lc->cmdsize;
   }
+}
+
+static gboolean
+gum_macho_module_image_has_linkedit_data (const GumMachoModuleImage * image,
+                                          const GumLinkeditDataCommand * data)
+{
+  if (image->linkedit == NULL)
+    return TRUE;
+
+  return gum_macho_module_image_has_linkedit_range (image, data->dataoff,
+      data->datasize);
 }
 
 /**
@@ -1248,6 +1356,8 @@ gum_macho_module_enumerate_rebases (GumMachoModule * self,
         count = gum_read_uleb128 (&p, end);
         for (i = 0; i != count; i++)
         {
+          if (details.offset >= details.segment->vm_size)
+            return;
           if (!func (&details, user_data))
             return;
           details.offset += self->pointer_size;
@@ -1268,6 +1378,8 @@ gum_macho_module_enumerate_rebases (GumMachoModule * self,
         skip = gum_read_uleb128 (&p, end);
         for (i = 0; i != count; ++i)
         {
+          if (details.offset >= details.segment->vm_size)
+            return;
           if (!func (&details, user_data))
             return;
           details.offset += self->pointer_size + skip;
@@ -1350,8 +1462,9 @@ gum_macho_module_enumerate_binds (GumMachoModule * self,
       case GUM_BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
         details.symbol_name = (gchar *) p;
         details.symbol_flags = immediate;
-        while (*p != '\0')
-          p++;
+        p = memchr (p, '\0', end - p);
+        if (p == NULL)
+          return;
         p++;
         break;
       case GUM_BIND_OPCODE_SET_TYPE_IMM:
@@ -1396,6 +1509,8 @@ gum_macho_module_enumerate_binds (GumMachoModule * self,
         skip = gum_read_uleb128 (&p, end);
         for (i = 0; i != count; ++i)
         {
+          if (details.offset >= details.segment->vm_size)
+            return;
           if (!func (&details, user_data))
             return;
           details.offset += self->pointer_size + skip;
@@ -1509,8 +1624,9 @@ gum_macho_module_enumerate_lazy_binds (GumMachoModule * self,
       case GUM_BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
         details.symbol_name = (gchar *) p;
         details.symbol_flags = immediate;
-        while (*p != '\0')
-          p++;
+        p = memchr (p, '\0', end - p);
+        if (p == NULL)
+          return;
         p++;
         break;
       case GUM_BIND_OPCODE_SET_TYPE_IMM:
@@ -2045,7 +2161,8 @@ gum_macho_module_enumerate_function_starts (
   {
     const GumLoadCommand * lc = command;
 
-    if (lc->cmd == GUM_LC_FUNCTION_STARTS)
+    if (lc->cmd == GUM_LC_FUNCTION_STARTS &&
+        gum_macho_module_image_has_linkedit_data (image, command))
     {
       const GumLinkeditDataCommand * starts = command;
       GumAddress linkedit;
@@ -2195,41 +2312,49 @@ gum_macho_module_load_image_header_from_filesystem (GumMachoModule * self,
 {
   gboolean success;
   GMappedFile * file;
-  gsize page_size, size, size_in_pages;
+  const guint8 * contents;
+  gsize file_size, page_size;
   gpointer data;
-  gsize data_size;
-  GBytes * blob;
-  gsize header_size, cursor;
+  gsize data_size, header_size, cursor;
   gboolean is_fat;
+  gsize size_in_pages;
+  GBytes * blob;
 
   file = g_mapped_file_new (path, FALSE, NULL);
   if (file == NULL)
     goto not_found;
+  contents = (const guint8 *) g_mapped_file_get_contents (file);
+  file_size = g_mapped_file_get_length (file);
 
   page_size = gum_query_page_size ();
   data = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
   data_size = page_size;
-  size = page_size;
 
   header_size = 0;
   cursor = 0;
   do
   {
+    gsize available;
     gsize header_offset = 0;
 
-    memcpy (data, g_mapped_file_get_contents (file) + cursor, size);
-    if (!gum_macho_module_get_header_offset_size (self, data, size,
+    if (cursor >= file_size)
+      goto invalid_image;
+    available = MIN (file_size - cursor, page_size);
+
+    memcpy (data, contents + cursor, available);
+    if (!gum_macho_module_get_header_offset_size (self, data, available,
         &header_offset, &header_size, error))
     {
-      gum_memory_free (data, data_size);
-      g_clear_pointer (&file, g_mapped_file_unref);
-      return FALSE;
+      goto propagate_error;
     }
 
     cursor += header_offset;
     is_fat = header_offset > 0;
   }
   while (is_fat);
+
+  if (header_size > file_size - cursor)
+    goto invalid_image;
 
   size_in_pages = header_size / page_size;
   if (header_size % page_size != 0)
@@ -2242,7 +2367,7 @@ gum_macho_module_load_image_header_from_filesystem (GumMachoModule * self,
     data = gum_memory_allocate (NULL, data_size, page_size, GUM_PAGE_RW);
   }
 
-  memcpy (data, g_mapped_file_get_contents (file) + cursor, header_size);
+  memcpy (data, contents + cursor, header_size);
 
   g_clear_pointer (&file, g_mapped_file_unref);
 
@@ -2258,6 +2383,18 @@ not_found:
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_FOUND,
         "Module not found at \"%s\"", path);
+    return FALSE;
+  }
+invalid_image:
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+        "Invalid Mach-O image");
+    goto propagate_error;
+  }
+propagate_error:
+  {
+    gum_memory_free (data, data_size);
+    g_mapped_file_unref (file);
     return FALSE;
   }
 }
@@ -2446,8 +2583,13 @@ gum_macho_module_load_image_from_blob (GumMachoModule * self,
       found = gum_macho_module_can_load (self, cpu_type, cpu_subtype);
       if (found)
       {
-        data = blob_start + GUINT32_FROM_BE (fat_arch->offset);
+        guint32 offset = GUINT32_FROM_BE (fat_arch->offset);
+
         size = GUINT32_FROM_BE (fat_arch->size);
+        if (offset > blob_size || size > blob_size - offset)
+          goto invalid_blob;
+
+        data = blob_start + offset;
       }
     }
 
@@ -2631,6 +2773,9 @@ gum_macho_module_take_image (GumMachoModule * self,
 
   header = (GumMachHeader32 *) image->data;
 
+  if (!gum_macho_module_check_load_commands (image))
+    goto beach;
+
   self->filetype = header->filetype;
 
   if (self->cpu_type == GUM_CPU_INVALID)
@@ -2663,7 +2808,7 @@ gum_macho_module_take_image (GumMachoModule * self,
           guint raw_path_len;
 
           raw_path = (const gchar *) command + dl->name.offset;
-          raw_path_len = lc->cmdsize - sizeof (GumDylibCommand);
+          raw_path_len = lc->cmdsize - dl->name.offset;
 
           self->name = g_strndup (raw_path, raw_path_len);
         }
@@ -2679,7 +2824,7 @@ gum_macho_module_take_image (GumMachoModule * self,
           guint raw_path_len;
 
           raw_path = (const gchar *) command + dl->name.offset;
-          raw_path_len = lc->cmdsize - sizeof (GumDylinkerCommand);
+          raw_path_len = lc->cmdsize - dl->name.offset;
 
           self->name = g_strndup (raw_path, raw_path_len);
         }
@@ -2833,9 +2978,9 @@ gum_macho_module_take_image (GumMachoModule * self,
     {
       if (image->linkedit != NULL)
       {
-        self->exports =
-            (const guint8 *) image->linkedit + exports_trie->dataoff;
-        self->exports_end = self->exports + exports_trie->datasize;
+        gum_macho_module_image_resolve_linkedit_range (image,
+            exports_trie->dataoff, exports_trie->datasize,
+            &self->exports, &self->exports_end);
         self->exports_malloc_data = NULL;
       }
       else
@@ -2857,21 +3002,24 @@ gum_macho_module_take_image (GumMachoModule * self,
   }
   else if (image->linkedit != NULL)
   {
-    self->rebases = (const guint8 *) image->linkedit + self->info->rebase_off;
-    self->rebases_end = self->rebases + self->info->rebase_size;
+    gum_macho_module_image_resolve_linkedit_range (image,
+        self->info->rebase_off, self->info->rebase_size,
+        &self->rebases, &self->rebases_end);
     self->rebases_malloc_data = NULL;
 
-    self->binds = (const guint8 *) image->linkedit + self->info->bind_off;
-    self->binds_end = self->binds + self->info->bind_size;
+    gum_macho_module_image_resolve_linkedit_range (image,
+        self->info->bind_off, self->info->bind_size,
+        &self->binds, &self->binds_end);
     self->binds_malloc_data = NULL;
 
-    self->lazy_binds =
-        (const guint8 *) image->linkedit + self->info->lazy_bind_off;
-    self->lazy_binds_end = self->lazy_binds + self->info->lazy_bind_size;
+    gum_macho_module_image_resolve_linkedit_range (image,
+        self->info->lazy_bind_off, self->info->lazy_bind_size,
+        &self->lazy_binds, &self->lazy_binds_end);
     self->lazy_binds_malloc_data = NULL;
 
-    self->exports = (const guint8 *) image->linkedit + self->info->export_off;
-    self->exports_end = self->exports + self->info->export_size;
+    gum_macho_module_image_resolve_linkedit_range (image,
+        self->info->export_off, self->info->export_size,
+        &self->exports, &self->exports_end);
     self->exports_malloc_data = NULL;
   }
   else
@@ -2924,6 +3072,165 @@ beach:
   }
 
   return success;
+}
+
+static gboolean
+gum_macho_module_check_load_commands (const GumMachoModuleImage * image)
+{
+  const GumMachHeader32 * header = image->data;
+  gsize header_size;
+  gboolean is_local_memory;
+  const guint8 * cursor, * end;
+  guint32 i;
+
+  header_size = (header->magic == GUM_MH_MAGIC_32)
+      ? sizeof (GumMachHeader32)
+      : sizeof (GumMachHeader64);
+
+  is_local_memory = image->bytes == NULL && image->malloc_data == NULL;
+  if (!is_local_memory &&
+      (header_size > image->size ||
+       header->sizeofcmds > image->size - header_size))
+  {
+    return FALSE;
+  }
+
+  cursor = (const guint8 *) image->data + header_size;
+  end = cursor + header->sizeofcmds;
+
+  for (i = 0; i != header->ncmds; i++)
+  {
+    const GumLoadCommand * lc = (const GumLoadCommand *) cursor;
+
+    if ((gsize) (end - cursor) < sizeof (GumLoadCommand))
+      return FALSE;
+    if (lc->cmdsize < sizeof (GumLoadCommand) ||
+        lc->cmdsize > (gsize) (end - cursor))
+    {
+      return FALSE;
+    }
+
+    if (!gum_macho_module_check_load_command (lc))
+      return FALSE;
+
+    cursor += lc->cmdsize;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+gum_macho_module_check_load_command (const GumLoadCommand * lc)
+{
+  switch (lc->cmd)
+  {
+    case GUM_LC_SEGMENT_32:
+    case GUM_LC_SEGMENT_64:
+      return gum_macho_module_check_segment (lc);
+    case GUM_LC_ID_DYLIB:
+    case GUM_LC_LOAD_DYLIB:
+    case GUM_LC_LOAD_WEAK_DYLIB:
+    case GUM_LC_REEXPORT_DYLIB:
+    case GUM_LC_LOAD_UPWARD_DYLIB:
+      return lc->cmdsize >= sizeof (GumDylibCommand) &&
+          gum_macho_module_check_string (lc,
+              ((const GumDylibCommand *) lc)->dylib.name.offset);
+    case GUM_LC_ID_DYLINKER:
+      return lc->cmdsize >= sizeof (GumDylinkerCommand) &&
+          gum_macho_module_check_string (lc,
+              ((const GumDylinkerCommand *) lc)->name.offset);
+    case GUM_LC_UUID:
+      return lc->cmdsize >= sizeof (GumUUIDCommand);
+    case GUM_LC_SOURCE_VERSION:
+      return lc->cmdsize >= sizeof (GumSourceVersionCommand);
+    case GUM_LC_DYLD_INFO_ONLY:
+      return lc->cmdsize >= sizeof (GumDyldInfoCommand);
+    case GUM_LC_SYMTAB:
+      return lc->cmdsize >= sizeof (GumSymtabCommand);
+    case GUM_LC_DYSYMTAB:
+      return lc->cmdsize >= sizeof (GumDysymtabCommand);
+    case GUM_LC_DYLD_EXPORTS_TRIE:
+    case GUM_LC_DYLD_CHAINED_FIXUPS:
+    case GUM_LC_FUNCTION_STARTS:
+      return lc->cmdsize >= sizeof (GumLinkeditDataCommand);
+    default:
+      return TRUE;
+  }
+}
+
+static gboolean
+gum_macho_module_check_segment (const GumLoadCommand * lc)
+{
+  if (lc->cmd == GUM_LC_SEGMENT_32)
+  {
+    const GumSegmentCommand32 * sc = (const GumSegmentCommand32 *) lc;
+
+    return lc->cmdsize >= sizeof (GumSegmentCommand32) &&
+        sc->nsects <= (lc->cmdsize - sizeof (GumSegmentCommand32)) /
+            sizeof (GumSection32) &&
+        sc->vmsize <= G_MAXUINT32 - sc->vmaddr;
+  }
+  else
+  {
+    const GumSegmentCommand64 * sc = (const GumSegmentCommand64 *) lc;
+
+    return lc->cmdsize >= sizeof (GumSegmentCommand64) &&
+        sc->nsects <= (lc->cmdsize - sizeof (GumSegmentCommand64)) /
+            sizeof (GumSection64) &&
+        sc->vmsize <= G_MAXUINT64 - sc->vmaddr;
+  }
+}
+
+static gboolean
+gum_macho_module_check_string (const GumLoadCommand * lc,
+                               guint32 offset)
+{
+  return offset < lc->cmdsize &&
+      memchr ((const guint8 *) lc + offset, '\0', lc->cmdsize - offset) != NULL;
+}
+
+static void
+gum_macho_module_image_resolve_linkedit_range (
+    const GumMachoModuleImage * image,
+    guint32 offset,
+    guint32 size,
+    const guint8 ** start,
+    const guint8 ** end)
+{
+  if (!gum_macho_module_image_has_linkedit_range (image, offset, size))
+  {
+    *start = NULL;
+    *end = NULL;
+    return;
+  }
+
+  *start = (const guint8 *) image->linkedit + offset;
+  *end = *start + size;
+}
+
+static gboolean
+gum_macho_module_image_has_linkedit_range (const GumMachoModuleImage * image,
+                                           guint64 offset,
+                                           guint64 size)
+{
+  const guint8 * linkedit = image->linkedit;
+  const guint8 * end;
+  guint64 available;
+
+  end = (const guint8 *) image->data + image->size;
+  if (image->bytes != NULL)
+  {
+    const guint8 * bytes_start;
+    gsize bytes_size;
+
+    bytes_start = g_bytes_get_data (image->bytes, &bytes_size);
+    if (linkedit >= bytes_start && linkedit < bytes_start + bytes_size)
+      end = bytes_start + bytes_size;
+  }
+
+  available = end - linkedit;
+
+  return offset <= available && size <= available - offset;
 }
 
 static void
@@ -3148,67 +3455,54 @@ gum_exports_trie_find (const guint8 * exports,
                        GumMachoExportDetails * details)
 {
   const gchar * s;
-  const guint8 * p;
+  const guint8 * node;
 
   if (exports == exports_end)
     return FALSE;
 
   s = name;
-  p = exports;
-  while (p != NULL)
+  node = exports;
+  while (node != NULL)
   {
-    gint64 terminal_size;
-    const guint8 * children;
-    guint8 child_count, i;
-    guint64 node_offset;
+    const guint8 * terminal, * terminal_end;
+    guint8 child_count;
+    const guint8 * p, * next;
+    guint8 i;
 
-    terminal_size = gum_read_uleb128 (&p, exports_end);
-
-    if (*s == '\0' && terminal_size != 0)
+    if (!gum_exports_trie_read_node (node, exports_end, &terminal,
+        &terminal_end, &child_count, &p))
     {
-      gum_macho_export_details_init_from_node (details, name, p, exports_end);
-      return TRUE;
+      return FALSE;
     }
 
-    children = p + terminal_size;
-    child_count = *children++;
-    p = children;
-    node_offset = 0;
+    if (*s == '\0' && terminal != terminal_end)
+    {
+      return gum_macho_export_details_init_from_node (details, name, terminal,
+          terminal_end);
+    }
+
+    next = NULL;
     for (i = 0; i != child_count; i++)
     {
-      const gchar * symbol_cur;
+      const gchar * edge;
+      gsize edge_length;
       gboolean matching_edge;
 
-      symbol_cur = s;
-      matching_edge = TRUE;
-      while (*p != '\0')
-      {
-        if (matching_edge)
-        {
-          if (*p != *symbol_cur)
-            matching_edge = FALSE;
-          symbol_cur++;
-        }
-        p++;
-      }
-      p++;
+      if (!gum_exports_trie_read_edge (&p, exports_end, &edge, &edge_length))
+        return FALSE;
 
+      matching_edge = edge_length != 0 && strncmp (edge, s, edge_length) == 0;
       if (matching_edge)
       {
-        node_offset = gum_read_uleb128 (&p, exports_end);
-        s = symbol_cur;
+        next = gum_exports_trie_read_child (&p, exports, exports_end);
+        s += edge_length;
         break;
       }
-      else
-      {
-        gum_skip_leb128 (&p, exports_end);
-      }
+
+      gum_skip_leb128 (&p, exports_end);
     }
 
-    if (node_offset != 0)
-      p = exports + node_offset;
-    else
-      p = NULL;
+    node = next;
   }
 
   return FALSE;
@@ -3250,7 +3544,7 @@ gum_exports_trie_foreach_with_prefix (const guint8 * exports,
   GumExportsTrieForeachContext ctx;
   gboolean carry_on;
   const gchar * s;
-  const guint8 * p;
+  const guint8 * node;
 
   if (exports == exports_end)
     return TRUE;
@@ -3265,55 +3559,48 @@ gum_exports_trie_foreach_with_prefix (const guint8 * exports,
   carry_on = TRUE;
 
   s = prefix;
-  p = exports;
-  while (p != NULL)
+  node = exports;
+  while (node != NULL)
   {
-    guint64 terminal_size;
-    guint8 child_count, i;
-    const guint8 * child;
+    const guint8 * terminal, * terminal_end;
+    guint8 child_count;
+    const guint8 * p, * next;
+    guint8 i;
 
     if (*s == '\0')
     {
-      carry_on = gum_exports_trie_traverse (p, &ctx);
+      carry_on = gum_exports_trie_traverse (node, &ctx);
       break;
     }
 
-    terminal_size = gum_read_uleb128 (&p, exports_end);
-    p += terminal_size;
-    child_count = *p++;
-    child = NULL;
-    for (i = 0; i != child_count && child == NULL; i++)
+    if (!gum_exports_trie_read_node (node, exports_end, &terminal,
+        &terminal_end, &child_count, &p))
     {
-      const guint8 * edge = p;
-      const gchar * symbol_cur = s;
-      gboolean matching_edge = TRUE;
-
-      while (*p != '\0')
-      {
-        if (matching_edge && *symbol_cur != '\0')
-        {
-          if (*p != *symbol_cur)
-            matching_edge = FALSE;
-          symbol_cur++;
-        }
-        p++;
-      }
-      p++;
-
-      if (matching_edge)
-      {
-        g_string_append_len (ctx.prefix, (const gchar *) edge,
-            (p - 1) - edge);
-        child = exports + gum_read_uleb128 (&p, exports_end);
-        s = symbol_cur;
-      }
-      else
-      {
-        gum_skip_leb128 (&p, exports_end);
-      }
+      break;
     }
 
-    p = child;
+    next = NULL;
+    for (i = 0; i != child_count; i++)
+    {
+      const gchar * edge;
+      gsize edge_length, prefix_length;
+
+      if (!gum_exports_trie_read_edge (&p, exports_end, &edge, &edge_length))
+        break;
+
+      prefix_length = MIN (edge_length, strlen (s));
+      if (edge_length != 0 && strncmp (edge, s, prefix_length) == 0)
+      {
+        g_string_append_len (ctx.prefix, edge, edge_length);
+        next = gum_exports_trie_read_child (&p, exports, exports_end);
+        s += prefix_length;
+        break;
+      }
+
+      gum_skip_leb128 (&p, exports_end);
+    }
+
+    node = next;
   }
 
   g_string_free (ctx.prefix, TRUE);
@@ -3322,78 +3609,178 @@ gum_exports_trie_foreach_with_prefix (const guint8 * exports,
 }
 
 static gboolean
-gum_exports_trie_traverse (const guint8 * p,
+gum_exports_trie_traverse (const guint8 * root,
                            GumExportsTrieForeachContext * ctx)
 {
-  GString * prefix = ctx->prefix;
-  const guint8 * exports = ctx->exports;
-  const guint8 * exports_end = ctx->exports_end;
-  gboolean carry_on;
+  gboolean carry_on = TRUE;
+  GHashTable * visited;
+  GArray * pending;
+  GumExportsTrieCursor cursor;
+
+  visited = g_hash_table_new (NULL, NULL);
+  pending = g_array_new (FALSE, FALSE, sizeof (GumExportsTrieCursor));
+
+  if (!gum_exports_trie_visit (root, ctx, visited, &cursor, &carry_on))
+    goto beach;
+  g_array_append_val (pending, cursor);
+
+  while (carry_on && pending->len != 0)
+  {
+    GumExportsTrieCursor * top;
+    const gchar * edge;
+    gsize edge_length;
+    const guint8 * child;
+
+    top = &g_array_index (pending, GumExportsTrieCursor, pending->len - 1);
+    if (top->remaining_children == 0 ||
+        !gum_exports_trie_read_edge (&top->next_child, ctx->exports_end,
+            &edge, &edge_length))
+    {
+      g_array_set_size (pending, pending->len - 1);
+      continue;
+    }
+    top->remaining_children--;
+
+    g_string_truncate (ctx->prefix, top->prefix_length);
+    g_string_append_len (ctx->prefix, edge, edge_length);
+
+    child = gum_exports_trie_read_child (&top->next_child, ctx->exports,
+        ctx->exports_end);
+    if (child == NULL)
+      continue;
+
+    if (gum_exports_trie_visit (child, ctx, visited, &cursor, &carry_on))
+      g_array_append_val (pending, cursor);
+  }
+
+beach:
+  g_array_free (pending, TRUE);
+  g_hash_table_unref (visited);
+
+  return carry_on;
+}
+
+static gboolean
+gum_exports_trie_visit (const guint8 * node,
+                        GumExportsTrieForeachContext * ctx,
+                        GHashTable * visited,
+                        GumExportsTrieCursor * cursor,
+                        gboolean * carry_on)
+{
+  const guint8 * terminal, * terminal_end;
+  guint8 child_count;
+  GumMachoExportDetails details;
+
+  if (!g_hash_table_add (visited, (gpointer) node))
+    return FALSE;
+
+  if (!gum_exports_trie_read_node (node, ctx->exports_end, &terminal,
+      &terminal_end, &child_count, &cursor->next_child))
+  {
+    return FALSE;
+  }
+  cursor->remaining_children = child_count;
+  cursor->prefix_length = ctx->prefix->len;
+
+  if (terminal != terminal_end &&
+      gum_macho_export_details_init_from_node (&details, ctx->prefix->str,
+          terminal, terminal_end))
+  {
+    *carry_on = ctx->func (&details, ctx->user_data);
+  }
+
+  return *carry_on;
+}
+
+static gboolean
+gum_exports_trie_read_node (const guint8 * node,
+                            const guint8 * exports_end,
+                            const guint8 ** terminal,
+                            const guint8 ** terminal_end,
+                            guint8 * child_count,
+                            const guint8 ** children)
+{
+  const guint8 * p = node;
   guint64 terminal_size;
-  guint8 child_count, i;
 
   terminal_size = gum_read_uleb128 (&p, exports_end);
-  if (terminal_size != 0)
-  {
-    GumMachoExportDetails details;
+  if (terminal_size >= (guint64) (exports_end - p))
+    return FALSE;
 
-    gum_macho_export_details_init_from_node (&details, prefix->str, p,
-        exports_end);
-
-    carry_on = ctx->func (&details, ctx->user_data);
-    if (!carry_on)
-      return FALSE;
-  }
-
-  p += terminal_size;
-  child_count = *p++;
-  for (i = 0; i != child_count; i++)
-  {
-    gsize length = 0;
-
-    while (*p != '\0')
-    {
-      g_string_append_c (prefix, *p++);
-      length++;
-    }
-    p++;
-
-    carry_on = gum_exports_trie_traverse (
-        exports + gum_read_uleb128 (&p, exports_end),
-        ctx);
-    if (!carry_on)
-      return FALSE;
-
-    g_string_truncate (prefix, prefix->len - length);
-  }
+  *terminal = p;
+  *terminal_end = p + terminal_size;
+  *child_count = **terminal_end;
+  *children = *terminal_end + 1;
 
   return TRUE;
 }
 
-static void
+static gboolean
+gum_exports_trie_read_edge (const guint8 ** p,
+                            const guint8 * exports_end,
+                            const gchar ** edge,
+                            gsize * length)
+{
+  const guint8 * terminator;
+
+  terminator = memchr (*p, '\0', exports_end - *p);
+  if (terminator == NULL)
+    return FALSE;
+
+  *edge = (const gchar *) *p;
+  *length = terminator - *p;
+  *p = terminator + 1;
+
+  return TRUE;
+}
+
+static const guint8 *
+gum_exports_trie_read_child (const guint8 ** p,
+                             const guint8 * exports,
+                             const guint8 * exports_end)
+{
+  guint64 offset;
+
+  offset = gum_read_uleb128 (p, exports_end);
+  if (offset == 0 || offset >= (guint64) (exports_end - exports))
+    return NULL;
+
+  return exports + offset;
+}
+
+static gboolean
 gum_macho_export_details_init_from_node (GumMachoExportDetails * details,
                                          const gchar * name,
-                                         const guint8 * node,
-                                         const guint8 * exports_end)
+                                         const guint8 * terminal,
+                                         const guint8 * terminal_end)
 {
-  const guint8 * p = node;
+  const guint8 * p = terminal;
 
   details->name = name;
-  details->flags = gum_read_uleb128 (&p, exports_end);
+  details->flags = gum_read_uleb128 (&p, terminal_end);
   if ((details->flags & GUM_EXPORT_SYMBOL_FLAGS_REEXPORT) != 0)
   {
-    details->reexport_library_ordinal = gum_read_uleb128 (&p, exports_end);
-    details->reexport_symbol = (*p != '\0') ? (gchar *) p : name;
+    const guint8 * reexport_symbol;
+
+    details->reexport_library_ordinal = gum_read_uleb128 (&p, terminal_end);
+
+    reexport_symbol = p;
+    if (memchr (reexport_symbol, '\0', terminal_end - reexport_symbol) == NULL)
+      return FALSE;
+    details->reexport_symbol =
+        (*reexport_symbol != '\0') ? (const gchar *) reexport_symbol : name;
   }
   else if ((details->flags & GUM_EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) != 0)
   {
-    details->stub = gum_read_uleb128 (&p, exports_end);
-    details->resolver = gum_read_uleb128 (&p, exports_end);
+    details->stub = gum_read_uleb128 (&p, terminal_end);
+    details->resolver = gum_read_uleb128 (&p, terminal_end);
   }
   else
   {
-    details->offset = gum_read_uleb128 (&p, exports_end);
+    details->offset = gum_read_uleb128 (&p, terminal_end);
   }
+
+  return TRUE;
 }
 
 static GumCpuType
