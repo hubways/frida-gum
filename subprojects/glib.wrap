@@ -1,6 +1,6 @@
 [wrap-git]
 url = https://github.com/frida-forks/glib.git
-revision = 40355343ed5a4c1bbcf0e4d84d67bfea0ee66938
+revision = c0b58a65f1137fafaf5847fbdd459f1f3a337056
 depth = 1
 
 [provide]
