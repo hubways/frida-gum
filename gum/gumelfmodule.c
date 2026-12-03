@@ -60,7 +60,7 @@ typedef guint GumElfDynamicAddressState;
 typedef struct _GumElfRelocationGroup GumElfRelocationGroup;
 typedef struct _GumElfEnumerateImportsContext GumElfEnumerateImportsContext;
 typedef struct _GumElfEnumerateExportsContext GumElfEnumerateExportsContext;
-typedef struct _GumElfStoreSymtabParamsContext GumElfStoreSymtabParamsContext;
+typedef struct _GumElfAdjustSymtabContext GumElfAdjustSymtabContext;
 typedef struct _GumElfEnumerateSymbolsContext GumElfEnumerateSymbolsContext;
 typedef struct _GumElfEnumerateDepsContext GumElfEnumerateDepsContext;
 typedef struct _GumElfStoreSonameContext GumElfStoreSonameContext;
@@ -90,6 +90,11 @@ struct _GumElfModule
   guint64 mapped_size;
   GumElfDynamicAddressState dynamic_address_state;
   const gchar * dynamic_strings;
+  gconstpointer dynamic_symbols;
+  gsize dynamic_symbol_size;
+  const guint16 * dynamic_symbol_versions;
+  const guint32 * dynamic_gnu_hash;
+  const guint32 * dynamic_sysv_hash;
 
   GMutex mutex;
 
@@ -155,17 +160,10 @@ struct _GumElfEnumerateExportsContext
   gpointer user_data;
 };
 
-struct _GumElfStoreSymtabParamsContext
+struct _GumElfAdjustSymtabContext
 {
-  guint pending;
-  gboolean found_hash;
-
-  gpointer entries;
-  gsize entry_size;
-  gsize entry_count;
-  const guint16 * versions;
-
   GumElfModule * module;
+  gsize entry_count;
 };
 
 struct _GumElfEnumerateSymbolsContext
@@ -215,6 +213,8 @@ static gboolean gum_try_load_debugdata_as_fallback_module (
     const GumElfSectionDetails * details, gpointer user_data);
 static gboolean gum_store_soname (const GumElfDynamicEntryDetails * details,
     gpointer user_data);
+static gboolean gum_elf_module_file_range_is_valid (GumElfModule * self,
+    guint64 offset, guint64 size);
 static gboolean gum_elf_module_emit_relocations (GumElfModule * self,
     const GumElfRelocationGroup * g, GumFoundElfRelocationFunc func,
     gpointer user_data);
@@ -233,10 +233,19 @@ static void gum_elf_module_parse_symbol (GumElfModule * self,
     const GumElfSym * sym, const gchar * strings, GumElfSymbolDetails * d);
 static void gum_elf_module_read_symbol (GumElfModule * self,
     gconstpointer raw_sym, GumElfSym * sym);
-static gboolean gum_store_symtab_params (
-    const GumElfDynamicEntryDetails * details, gpointer user_data);
+static gsize gum_elf_module_count_dynamic_symbols (GumElfModule * self);
+static gsize gum_elf_module_count_gnu_hash_symbols (GumElfModule * self);
+static gsize gum_elf_module_count_sysv_hash_symbols (GumElfModule * self);
 static gboolean gum_adjust_symtab_params (const GumElfSectionDetails * details,
     gpointer user_data);
+static gboolean gum_elf_module_find_symbol_in_gnu_hash (GumElfModule * self,
+    const gchar * name, GumElfSymbolDetails * details);
+static gboolean gum_elf_module_find_symbol_in_sysv_hash (GumElfModule * self,
+    const gchar * name, GumElfSymbolDetails * details);
+static gboolean gum_elf_module_symbol_matches (GumElfModule * self,
+    guint32 index, const gchar * name, GumElfSymbolDetails * details);
+static guint32 gum_elf_gnu_hash (const gchar * name);
+static guint32 gum_elf_sysv_hash (const gchar * name);
 static gboolean gum_count_and_emit_symbol (const GumElfSymbolDetails * details,
     gpointer user_data);
 static void gum_elf_module_enumerate_symbols_in_section (GumElfModule * self,
@@ -265,14 +274,12 @@ static gpointer gum_elf_module_resolve_dynamic_virtual_location (
     GumElfModule * self, GumAddress address);
 static gpointer gum_elf_module_resolve_online_location (GumElfModule * self,
     GumAddress address);
-static gboolean gum_store_dynamic_string_table (
+static gboolean gum_store_dynamic_tables (
     const GumElfDynamicEntryDetails * details, gpointer user_data);
 
 static gboolean gum_elf_module_check_bounds (GumElfModule * self,
     gconstpointer left, gconstpointer right, gconstpointer base, gsize size,
     const gchar * name, GError ** error);
-static gboolean gum_elf_module_file_range_is_valid (GumElfModule * self,
-    guint64 offset, guint64 size);
 static gboolean gum_elf_module_check_readable (GumElfModule * self,
     gconstpointer left, gconstpointer right, gconstpointer base,
     const gchar * name, GError ** error);
@@ -651,8 +658,8 @@ gum_elf_module_load (GumElfModule * self,
   self->dynamic_address_state =
       gum_elf_module_detect_dynamic_address_state (self);
 
-  gum_elf_module_enumerate_dynamic_entries (self,
-      gum_store_dynamic_string_table, self);
+  gum_elf_module_enumerate_dynamic_entries (self, gum_store_dynamic_tables,
+      self);
 
   if (!gum_elf_module_load_section_details (self, error))
   {
@@ -1144,6 +1151,11 @@ static void
 gum_elf_module_unload (GumElfModule * self)
 {
   self->dynamic_strings = NULL;
+  self->dynamic_symbols = NULL;
+  self->dynamic_symbol_size = 0;
+  self->dynamic_symbol_versions = NULL;
+  self->dynamic_gnu_hash = NULL;
+  self->dynamic_sysv_hash = NULL;
   self->dynamic_address_state = GUM_ELF_DYNAMIC_ADDRESS_PRISTINE;
   self->mapped_size = GUM_ELF_DEFAULT_MAPPED_SIZE;
   self->preferred_address = 0;
@@ -1920,6 +1932,34 @@ gum_elf_module_enumerate_dynamic_symbols (GumElfModule * self,
       user_data);
 }
 
+/**
+ * gum_elf_module_find_dynamic_symbol_by_name:
+ * @self: module
+ * @name: name of the symbol
+ * @details: (out caller-allocates): details of the symbol found
+ *
+ * Looks up the default version of a dynamic symbol that the module defines,
+ * using its GNU or SysV hash table.
+ *
+ * Returns: whether the symbol was found
+ */
+gboolean
+gum_elf_module_find_dynamic_symbol_by_name (GumElfModule * self,
+                                            const gchar * name,
+                                            GumElfSymbolDetails * details)
+{
+  if (self->dynamic_symbols == NULL)
+    return FALSE;
+
+  if (self->dynamic_gnu_hash != NULL)
+    return gum_elf_module_find_symbol_in_gnu_hash (self, name, details);
+
+  if (self->dynamic_sysv_hash != NULL)
+    return gum_elf_module_find_symbol_in_sysv_hash (self, name, details);
+
+  return FALSE;
+}
+
 void
 _gum_elf_module_enumerate_default_dynamic_symbols (GumElfModule * self,
                                                    GumFoundElfSymbolFunc func,
@@ -1948,45 +1988,31 @@ gum_elf_module_enumerate_dynamic_symbols_with_versions (
     GumFoundElfSymbolFunc func,
     gpointer user_data)
 {
-  GumElfStoreSymtabParamsContext ctx;
-  gsize i;
+  gsize entry_count;
   gconstpointer data;
   gsize size;
   GError ** error = NULL;
+  const guint16 * versions = self->dynamic_symbol_versions;
+  gsize i;
 
-  ctx.pending = 3;
-  ctx.found_hash = FALSE;
-
-  ctx.entries = NULL;
-  ctx.entry_size = 0;
-  ctx.entry_count = 0;
-  ctx.versions = NULL;
-
-  ctx.module = self;
-
-  gum_elf_module_enumerate_dynamic_entries (self, gum_store_symtab_params,
-      &ctx);
-  if (ctx.pending != 0 || ctx.entry_count == 0)
+  entry_count = gum_elf_module_count_dynamic_symbols (self);
+  if (entry_count == 0)
     return;
-
-  gum_elf_module_enumerate_sections (self, gum_adjust_symtab_params, &ctx);
 
   data = gum_elf_module_get_live_data (self, &size);
 
-  if (ctx.versions != NULL)
-  {
-    GUM_CHECK_BOUNDS (ctx.versions, ctx.versions + ctx.entry_count,
-        "symbol versions");
-  }
+  if (versions != NULL)
+    GUM_CHECK_BOUNDS (versions, versions + entry_count, "symbol versions");
 
-  for (i = 1; i != ctx.entry_count; i++)
+  for (i = 1; i != entry_count; i++)
   {
-    gconstpointer entry = (const guint8 *) ctx.entries + (i * ctx.entry_size);
+    gconstpointer entry = (const guint8 *) self->dynamic_symbols +
+        (i * self->dynamic_symbol_size);
     GumElfSym sym;
     GumElfSymbolDetails details;
 
-    if (!include_hidden && ctx.versions != NULL &&
-        (gum_elf_module_read_uint16 (self, &ctx.versions[i]) &
+    if (!include_hidden && versions != NULL &&
+        (gum_elf_module_read_uint16 (self, &versions[i]) &
          GUM_ELF_VERSYM_HIDDEN) != 0)
     {
       continue;
@@ -2100,171 +2126,350 @@ gum_elf_module_read_symbol (GumElfModule * self,
 #undef GUM_READ_SYM32
 }
 
-static gboolean
-gum_store_symtab_params (const GumElfDynamicEntryDetails * details,
-                         gpointer user_data)
+static gsize
+gum_elf_module_count_dynamic_symbols (GumElfModule * self)
 {
-  GumElfStoreSymtabParamsContext * ctx = user_data;
-  GumElfModule * self = ctx->module;
+  gsize count = 0;
+  GumElfAdjustSymtabContext ctx;
+
+  if (self->dynamic_symbols == NULL || self->dynamic_symbol_size == 0)
+    return 0;
+
+  if (self->dynamic_gnu_hash != NULL)
+    count = gum_elf_module_count_gnu_hash_symbols (self);
+  if (count == 0 && self->dynamic_sysv_hash != NULL)
+    count = gum_elf_module_count_sysv_hash_symbols (self);
+  if (count == 0)
+    return 0;
+
+  ctx.module = self;
+  ctx.entry_count = count;
+
+  gum_elf_module_enumerate_sections (self, gum_adjust_symtab_params, &ctx);
+
+  return ctx.entry_count;
+}
+
+static gsize
+gum_elf_module_count_gnu_hash_symbols (GumElfModule * self)
+{
+  const guint32 * hash_params = self->dynamic_gnu_hash;
+  gconstpointer data;
+  gsize size;
+  GError ** error = NULL;
+  guint32 nbuckets;
+  guint32 symoffset;
+  guint32 bloom_size;
+  guint word_size;
+  const guint8 * bloom;
+  guint remaining;
+  const guint32 * buckets;
+  const guint32 * chain;
+  guint32 highest_index, bucket_index;
+  gsize bloom_bytes, buckets_bytes;
+  gsize max_chain_entries;
+
+  data = gum_elf_module_get_live_data (self, &size);
+
+  GUM_CHECK_BOUNDS (hash_params,
+      (const guint8 *) hash_params + (4 * sizeof (guint32)),
+      "GNU hash header");
+
+  nbuckets = hash_params[0];
+  symoffset = hash_params[1];
+  bloom_size = hash_params[2];
+
+  word_size = gum_elf_module_get_pointer_size (self);
+
+  bloom = (const guint8 *) (hash_params + 4);
+
+  remaining = (const guint8 *) data + size - bloom;
+  if ((gsize) bloom_size > (gsize) remaining / word_size)
+    goto propagate_error;
+  bloom_bytes = (gsize) bloom_size * word_size;
+  GUM_CHECK_BOUNDS (bloom, bloom + bloom_bytes, "GNU hash bloom");
+
+  buckets = (const guint32 *) (bloom + bloom_bytes);
+
+  remaining = (const guint8 *) data + size - (const guint8 *) buckets;
+  if ((gsize) nbuckets > (gsize) remaining / sizeof (guint32))
+    goto propagate_error;
+  buckets_bytes = (gsize) nbuckets * sizeof (guint32);
+  GUM_CHECK_BOUNDS (buckets,
+      (const guint8 *) buckets + buckets_bytes,
+      "GNU hash buckets");
+
+  chain = buckets + nbuckets;
+  GUM_CHECK_BOUNDS (chain, (const guint8 *) chain + 1, "GNU hash chain");
+
+  highest_index = 0;
+  for (bucket_index = 0; bucket_index != nbuckets; bucket_index++)
+    highest_index = MAX (buckets[bucket_index], highest_index);
+
+  if (highest_index >= symoffset)
+  {
+    max_chain_entries = ((const guint8 *) data + size -
+        (const guint8 *) chain) / sizeof (guint32);
+
+    while (TRUE)
+    {
+      guint32 chain_index = highest_index - symoffset;
+      guint32 hash;
+
+      if ((gsize) chain_index >= max_chain_entries)
+        goto propagate_error;
+
+      hash = chain[chain_index];
+
+      if ((hash & 1) != 0)
+        break;
+
+      highest_index++;
+    }
+  }
+
+  return highest_index + 1;
+
+propagate_error:
+  return 0;
+}
+
+static gsize
+gum_elf_module_count_sysv_hash_symbols (GumElfModule * self)
+{
+  const guint32 * hash_params = self->dynamic_sysv_hash;
   gconstpointer data;
   gsize size;
   GError ** error = NULL;
 
   data = gum_elf_module_get_live_data (self, &size);
 
-  switch (details->tag)
-  {
-    case GUM_ELF_DYNAMIC_SYMTAB:
-      ctx->entries = gum_elf_module_resolve_dynamic_virtual_location (
-          ctx->module, details->val);
-      ctx->pending--;
-      break;
-    case GUM_ELF_DYNAMIC_SYMENT:
-      ctx->entry_size = details->val;
-      ctx->pending--;
-      break;
-    case GUM_ELF_DYNAMIC_VERSYM:
-      ctx->versions = gum_elf_module_resolve_dynamic_virtual_location (
-          ctx->module, details->val);
-      break;
-    case GUM_ELF_DYNAMIC_HASH:
-    {
-      const guint32 * hash_params;
-      guint32 nchain;
+  GUM_CHECK_BOUNDS (hash_params,
+      (const guint8 *) hash_params + (2 * sizeof (guint32)),
+      "SYSV hash header");
 
-      if (ctx->found_hash)
-        break;
-
-      hash_params = gum_elf_module_resolve_dynamic_virtual_location (
-          ctx->module, details->val);
-      if (hash_params == NULL)
-        break;
-
-      GUM_CHECK_BOUNDS (hash_params,
-          (const guint8 *) hash_params + (2 * sizeof (guint32)),
-          "SYSV hash header");
-
-      nchain = hash_params[1];
-
-      ctx->found_hash = TRUE;
-      ctx->entry_count = nchain;
-      ctx->pending--;
-
-      break;
-    }
-    case GUM_ELF_DYNAMIC_GNU_HASH:
-    {
-      const guint32 * hash_params;
-      guint32 nbuckets;
-      guint32 symoffset;
-      guint32 bloom_size;
-      guint word_size;
-      const guint8 * bloom;
-      guint remaining;
-      const guint32 * buckets;
-      const guint32 * chain;
-      guint32 highest_index, bucket_index;
-      gsize bloom_bytes, buckets_bytes;
-      gsize max_chain_entries;
-
-      if (ctx->found_hash)
-        break;
-
-      hash_params = gum_elf_module_resolve_dynamic_virtual_location (
-          ctx->module, details->val);
-      if (hash_params == NULL)
-        break;
-
-      GUM_CHECK_BOUNDS (hash_params,
-          (const guint8 *) hash_params + (4 * sizeof (guint32)),
-          "GNU hash header");
-
-      nbuckets = hash_params[0];
-      symoffset = hash_params[1];
-      bloom_size = hash_params[2];
-
-      word_size = gum_elf_module_get_pointer_size (self);
-
-      bloom = (const guint8 *) (hash_params + 4);
-
-      remaining = (const guint8 *) data + size - bloom;
-      if ((gsize) bloom_size > (gsize) remaining / word_size)
-        goto propagate_error;
-      bloom_bytes = (gsize) bloom_size * word_size;
-      GUM_CHECK_BOUNDS (bloom, bloom + bloom_bytes, "GNU hash bloom");
-
-      buckets = (const guint32 *) (bloom + bloom_bytes);
-
-      remaining = (const guint8 *) data + size - (const guint8 *) buckets;
-      if ((gsize) nbuckets > (gsize) remaining / sizeof (guint32))
-        goto propagate_error;
-      buckets_bytes = (gsize) nbuckets * sizeof (guint32);
-      GUM_CHECK_BOUNDS (buckets,
-          (const guint8 *) buckets + buckets_bytes,
-          "GNU hash buckets");
-
-      chain = buckets + nbuckets;
-      GUM_CHECK_BOUNDS (chain, (const guint8 *) chain + 1, "GNU hash chain");
-
-      ctx->found_hash = TRUE;
-
-      highest_index = 0;
-      for (bucket_index = 0; bucket_index != nbuckets; bucket_index++)
-        highest_index = MAX (buckets[bucket_index], highest_index);
-
-      if (highest_index >= symoffset)
-      {
-        max_chain_entries = ((const guint8 *) data + size -
-            (const guint8 *) chain) / sizeof (guint32);
-
-        while (TRUE)
-        {
-          guint32 chain_index = highest_index - symoffset;
-          guint32 hash;
-
-          if ((gsize) chain_index >= max_chain_entries)
-            goto propagate_error;
-
-          hash = chain[chain_index];
-
-          if ((hash & 1) != 0)
-            break;
-
-          highest_index++;
-        }
-      }
-
-      ctx->entry_count = highest_index + 1;
-      ctx->pending--;
-
-      break;
-    }
-    default:
-      break;
-  }
-
-  return TRUE;
+  return hash_params[1];
 
 propagate_error:
-  {
-    ctx->found_hash = FALSE;
-    return TRUE;
-  }
+  return 0;
 }
 
 static gboolean
 gum_adjust_symtab_params (const GumElfSectionDetails * details,
                           gpointer user_data)
 {
-  GumElfStoreSymtabParamsContext * ctx = user_data;
+  GumElfAdjustSymtabContext * ctx = user_data;
+  GumElfModule * self = ctx->module;
 
-  if (details->address == GUM_ADDRESS (ctx->entries))
+  if (details->address == GUM_ADDRESS (self->dynamic_symbols))
   {
-    ctx->entry_count = details->size / ctx->entry_size;
+    ctx->entry_count = details->size / self->dynamic_symbol_size;
     return FALSE;
   }
 
   return TRUE;
+}
+
+static gboolean
+gum_elf_module_find_symbol_in_gnu_hash (GumElfModule * self,
+                                        const gchar * name,
+                                        GumElfSymbolDetails * details)
+{
+  const guint32 * header = self->dynamic_gnu_hash;
+  gconstpointer data;
+  gsize size;
+  GError ** error = NULL;
+  guint32 nbuckets, symoffset, bloom_size, bloom_shift;
+  guint word_size, word_bits;
+  const guint8 * bloom;
+  guint32 hash;
+  gconstpointer word_location;
+  guint64 word, mask;
+  const guint32 * buckets;
+  guint32 index;
+  const guint32 * chain;
+  guint32 chain_hash;
+
+  data = gum_elf_module_get_live_data (self, &size);
+
+  GUM_CHECK_BOUNDS (header, header + 4, "GNU hash header");
+
+  nbuckets = gum_elf_module_read_uint32 (self, &header[0]);
+  symoffset = gum_elf_module_read_uint32 (self, &header[1]);
+  bloom_size = gum_elf_module_read_uint32 (self, &header[2]);
+  bloom_shift = gum_elf_module_read_uint32 (self, &header[3]);
+  if (nbuckets == 0 || bloom_size == 0)
+    return FALSE;
+
+  word_size = gum_elf_module_get_pointer_size (self);
+  word_bits = word_size * 8;
+  bloom = (const guint8 *) (header + 4);
+
+  hash = gum_elf_gnu_hash (name);
+
+  word_location = bloom + ((hash / word_bits) % bloom_size) * word_size;
+  GUM_CHECK_BOUNDS (word_location, (const guint8 *) word_location + word_size,
+      "GNU hash bloom");
+  word = (word_size == 8)
+      ? gum_elf_module_read_uint64 (self, word_location)
+      : gum_elf_module_read_uint32 (self, word_location);
+  mask = (G_GUINT64_CONSTANT (1) << (hash % word_bits)) |
+      (G_GUINT64_CONSTANT (1) << ((hash >> bloom_shift) % word_bits));
+  if ((word & mask) != mask)
+    return FALSE;
+
+  buckets = (const guint32 *) (bloom + (gsize) bloom_size * word_size);
+  GUM_CHECK_BOUNDS (&buckets[hash % nbuckets], &buckets[hash % nbuckets] + 1,
+      "GNU hash bucket");
+  index = gum_elf_module_read_uint32 (self, &buckets[hash % nbuckets]);
+  if (index < symoffset)
+    return FALSE;
+
+  chain = buckets + nbuckets;
+
+  do
+  {
+    const guint32 * chain_entry = &chain[index - symoffset];
+
+    GUM_CHECK_BOUNDS (chain_entry, chain_entry + 1, "GNU hash chain");
+    chain_hash = gum_elf_module_read_uint32 (self, chain_entry);
+
+    if ((chain_hash | 1) == (hash | 1) &&
+        gum_elf_module_symbol_matches (self, index, name, details))
+    {
+      return TRUE;
+    }
+
+    index++;
+  }
+  while ((chain_hash & 1) == 0);
+
+  return FALSE;
+
+propagate_error:
+  return FALSE;
+}
+
+static gboolean
+gum_elf_module_find_symbol_in_sysv_hash (GumElfModule * self,
+                                         const gchar * name,
+                                         GumElfSymbolDetails * details)
+{
+  const guint32 * header = self->dynamic_sysv_hash;
+  gconstpointer data;
+  gsize size;
+  GError ** error = NULL;
+  guint32 nbuckets, nchain;
+  const guint32 * buckets, * chain;
+  guint32 hash, steps, index;
+
+  data = gum_elf_module_get_live_data (self, &size);
+
+  GUM_CHECK_BOUNDS (header, header + 2, "SYSV hash header");
+
+  nbuckets = gum_elf_module_read_uint32 (self, &header[0]);
+  nchain = gum_elf_module_read_uint32 (self, &header[1]);
+  if (nbuckets == 0)
+    return FALSE;
+
+  buckets = header + 2;
+  chain = buckets + nbuckets;
+  GUM_CHECK_BOUNDS (buckets, chain + nchain, "SYSV hash table");
+
+  hash = gum_elf_sysv_hash (name);
+
+  steps = 0;
+  for (index = gum_elf_module_read_uint32 (self, &buckets[hash % nbuckets]);
+      index != 0 && index < nchain && steps != nchain;
+      index = gum_elf_module_read_uint32 (self, &chain[index]), steps++)
+  {
+    if (gum_elf_module_symbol_matches (self, index, name, details))
+      return TRUE;
+  }
+
+  return FALSE;
+
+propagate_error:
+  return FALSE;
+}
+
+static gboolean
+gum_elf_module_symbol_matches (GumElfModule * self,
+                               guint32 index,
+                               const gchar * name,
+                               GumElfSymbolDetails * details)
+{
+  gconstpointer data;
+  gsize size;
+  GError ** error = NULL;
+  const guint16 * version;
+  gconstpointer entry;
+  GumElfSym sym;
+
+  data = gum_elf_module_get_live_data (self, &size);
+
+  if (self->dynamic_symbol_versions != NULL)
+  {
+    version = &self->dynamic_symbol_versions[index];
+    GUM_CHECK_BOUNDS (version, version + 1, "symbol version");
+    if ((gum_elf_module_read_uint16 (self, version) &
+        GUM_ELF_VERSYM_HIDDEN) != 0)
+    {
+      return FALSE;
+    }
+  }
+
+  entry = (const guint8 *) self->dynamic_symbols +
+      (index * self->dynamic_symbol_size);
+  GUM_CHECK_BOUNDS (entry, (const guint8 *) entry + self->dynamic_symbol_size,
+      "symbol");
+
+  gum_elf_module_read_symbol (self, entry, &sym);
+  if (sym.shndx == GUM_ELF_SHDR_INDEX_UNDEF ||
+      GUM_ELF_ST_BIND (sym.info) == GUM_ELF_BIND_LOCAL)
+  {
+    return FALSE;
+  }
+
+  gum_elf_module_parse_symbol (self, &sym, self->dynamic_strings, details);
+  GUM_CHECK_STR_BOUNDS (details->name, "symbol name");
+
+  return strcmp (details->name, name) == 0;
+
+propagate_error:
+  return FALSE;
+}
+
+static guint32
+gum_elf_gnu_hash (const gchar * name)
+{
+  guint32 hash = 5381;
+  const guint8 * cursor;
+
+  for (cursor = (const guint8 *) name; *cursor != '\0'; cursor++)
+    hash = (hash << 5) + hash + *cursor;
+
+  return hash;
+}
+
+static guint32
+gum_elf_sysv_hash (const gchar * name)
+{
+  guint32 hash = 0;
+  const guint8 * cursor;
+
+  for (cursor = (const guint8 *) name; *cursor != '\0'; cursor++)
+  {
+    guint32 high;
+
+    hash = (hash << 4) + *cursor;
+    high = hash & 0xf0000000;
+    if (high != 0)
+      hash ^= high >> 24;
+    hash &= ~high;
+  }
+
+  return hash;
 }
 
 /**
@@ -2683,17 +2888,41 @@ gum_elf_module_resolve_online_location (GumElfModule * self,
 }
 
 static gboolean
-gum_store_dynamic_string_table (const GumElfDynamicEntryDetails * details,
-                                gpointer user_data)
+gum_store_dynamic_tables (const GumElfDynamicEntryDetails * details,
+                          gpointer user_data)
 {
   GumElfModule * self = user_data;
 
-  if (details->tag != GUM_ELF_DYNAMIC_STRTAB)
-    return TRUE;
+  switch (details->tag)
+  {
+    case GUM_ELF_DYNAMIC_STRTAB:
+      self->dynamic_strings =
+          gum_elf_module_resolve_dynamic_virtual_location (self, details->val);
+      break;
+    case GUM_ELF_DYNAMIC_SYMTAB:
+      self->dynamic_symbols =
+          gum_elf_module_resolve_dynamic_virtual_location (self, details->val);
+      break;
+    case GUM_ELF_DYNAMIC_SYMENT:
+      self->dynamic_symbol_size = details->val;
+      break;
+    case GUM_ELF_DYNAMIC_VERSYM:
+      self->dynamic_symbol_versions =
+          gum_elf_module_resolve_dynamic_virtual_location (self, details->val);
+      break;
+    case GUM_ELF_DYNAMIC_GNU_HASH:
+      self->dynamic_gnu_hash =
+          gum_elf_module_resolve_dynamic_virtual_location (self, details->val);
+      break;
+    case GUM_ELF_DYNAMIC_HASH:
+      self->dynamic_sysv_hash =
+          gum_elf_module_resolve_dynamic_virtual_location (self, details->val);
+      break;
+    default:
+      break;
+  }
 
-  self->dynamic_strings = gum_elf_module_resolve_dynamic_virtual_location (self,
-      details->val);
-  return FALSE;
+  return TRUE;
 }
 
 static gboolean
