@@ -208,15 +208,24 @@ main (gint argc, gchar * argv[])
   TESTLIST_REGISTER (x86writer);
   if (cs_support (CS_ARCH_X86))
     TESTLIST_REGISTER (x86relocator);
+#ifdef HAVE_I386
+  TESTLIST_REGISTER (x86reader);
+#endif
   TESTLIST_REGISTER (armwriter);
   if (cs_support (CS_ARCH_ARM))
     TESTLIST_REGISTER (armrelocator);
+#ifdef HAVE_ARM
+  TESTLIST_REGISTER (armreader);
+#endif
   TESTLIST_REGISTER (thumbwriter);
   if (cs_support (CS_ARCH_ARM))
     TESTLIST_REGISTER (thumbrelocator);
   TESTLIST_REGISTER (arm64writer);
   if (cs_support (CS_ARCH_ARM64))
     TESTLIST_REGISTER (arm64relocator);
+#ifdef HAVE_ARM64
+  TESTLIST_REGISTER (arm64reader);
+#endif
   TESTLIST_REGISTER (interceptor);
 #ifdef HAVE_TINYCC
   TESTLIST_REGISTER_WITH_DATA (cmodule,

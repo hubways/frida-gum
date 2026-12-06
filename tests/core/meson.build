@@ -69,6 +69,7 @@ endif
 
 if host_arch in ['x86', 'x86_64']
   core_sources += [
+    'arch-x86' / 'x86reader.c',
     'arch-x86' / 'stalker-x86.c',
   ]
   if host_os == 'macos'
@@ -80,6 +81,7 @@ endif
 
 if host_arch == 'arm'
   core_sources += [
+    'arch-arm' / 'armreader.c',
     'arch-arm' / 'interceptor-arm.c',
     'arch-arm' / 'stalker-arm.c',
   ]
@@ -87,6 +89,7 @@ endif
 
 if host_arch == 'arm64'
   core_sources += [
+    'arch-arm64' / 'arm64reader.c',
     'arch-arm64' / 'interceptor-arm64.c',
     'arch-arm64' / 'stalker-arm64.c',
   ]

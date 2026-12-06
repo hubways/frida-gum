@@ -78,6 +78,8 @@ struct _GumStalkerTransformerInterface
 
   gpointer (* get_user_data) (GumStalkerTransformer * self,
       GumThreadId thread_id);
+  const GumMemoryRange * (* get_exclusions) (GumStalkerTransformer * self,
+      GumThreadId thread_id, guint * n_exclusions);
 };
 
 struct _GumStalkerObserverInterface
@@ -220,6 +222,9 @@ GUM_API GumStalkerTransformer * gum_stalker_transformer_make_default (void);
 GUM_API GumStalkerTransformer * gum_stalker_transformer_make_from_callback (
     GumStalkerTransformerCallback callback, gpointer data,
     GDestroyNotify data_destroy);
+GUM_API GumStalkerTransformer * gum_stalker_transformer_make_excluding (
+    GumStalkerTransformer * transformer, const GumMemoryRange * ranges,
+    guint n_ranges);
 
 GUM_API void gum_stalker_transformer_transform_block (
     GumStalkerTransformer * self, GumStalkerIterator * iterator,
@@ -232,10 +237,14 @@ GUM_API GumMemoryAccess gum_stalker_iterator_get_memory_access (
     GumStalkerIterator * self);
 GUM_API void gum_stalker_iterator_put_callout (GumStalkerIterator * self,
     GumStalkerCallout callout, gpointer data, GDestroyNotify data_destroy);
+GUM_API void gum_stalker_iterator_put_chaining_jump (
+    GumStalkerIterator * self, gconstpointer target);
 GUM_API void gum_stalker_iterator_put_chaining_return (
     GumStalkerIterator * self);
 GUM_API csh gum_stalker_iterator_get_capstone (GumStalkerIterator * self);
 GUM_API GumCpuReg gum_stalker_iterator_get_user_data_reg (
+    GumStalkerIterator * self);
+GUM_API void gum_stalker_iterator_release_user_data_reg (
     GumStalkerIterator * self);
 
 #define GUM_DECLARE_OBSERVER_INCREMENT(name) \

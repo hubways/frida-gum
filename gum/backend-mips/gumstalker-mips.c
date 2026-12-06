@@ -216,6 +216,12 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
 }
 
 void
+gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
+                                        gconstpointer target)
+{
+}
+
+void
 gum_stalker_iterator_put_chaining_return (GumStalkerIterator * self)
 {
 }
@@ -225,6 +231,11 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
 {
   g_assert_not_reached ();
   return MIPS_REG_INVALID;
+}
+
+void
+gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self)
+{
 }
 
 csh

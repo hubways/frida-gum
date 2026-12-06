@@ -9,12 +9,12 @@
 
 #ifndef HAVE_WINDOWS
 # include <lzma.h>
+# include <unistd.h>
 #endif
 
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <fcntl.h>
-# include <unistd.h>
 # include <pthread.h>
 # include <sys/wait.h>
 # ifndef F_SETPIPE_SZ
@@ -27,11 +27,16 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (call)
   TESTENTRY (ret)
   TESTENTRY (exec)
+  TESTENTRY (exclusions_can_be_given_per_follow)
+  TESTENTRY (call_through_stub_into_excluded_range_should_run_natively)
+  TESTENTRY (call_through_ibt_plt_into_excluded_range_should_run_natively)
   TESTENTRY (call_depth)
   TESTENTRY (call_probe)
   TESTENTRY (custom_transformer)
   TESTENTRY (user_data_reg_should_hold_user_data_across_instructions)
   TESTENTRY (user_data_reg_should_not_clobber_target_registers)
+  TESTENTRY (user_data_reg_should_yield_to_insn_touching_both_regs)
+  TESTENTRY (user_data_reg_should_hold_target_value_once_released)
   TESTENTRY (callout_should_see_target_regs_while_held)
   TESTENTRY (transformer_should_be_able_to_skip_call)
   TESTENTRY (transformer_should_be_able_to_replace_call_with_callout)
@@ -46,6 +51,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_for_current_thread_should_be_supported)
   TESTENTRY (invalidation_for_specific_thread_should_be_supported)
   TESTENTRY (invalidation_should_allow_block_to_grow)
+  TESTENTRY (invalidation_should_release_callouts_of_grown_block)
+  TESTENTRY (invalidation_should_leave_next_block_intact)
+  TESTENTRY (invalidation_should_leave_pending_return_intact)
+  TESTENTRY (conditional_branch_can_be_forced)
 
   TESTENTRY (unconditional_jumps)
   TESTENTRY (short_conditional_jump_true)
@@ -96,6 +105,13 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (create_thread)
 #endif
   TESTENTRY (unfollow_should_handle_terminated_thread)
+  TESTENTRY (unfollow_should_take_effect_in_chained_code)
+#ifndef HAVE_WINDOWS
+  TESTENTRY (unfollow_should_take_effect_after_blocking_read)
+#endif
+  TESTENTRY (unfollow_should_take_effect_after_sleep)
+  TESTENTRY (unfollow_should_take_effect_after_condition_wait)
+  TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
   TESTENTRY (self_modifying_code_should_be_detected_with_threshold_minus_one)
   TESTENTRY (self_modifying_code_should_not_be_detected_with_threshold_zero)
   TESTENTRY (self_modifying_code_should_be_detected_with_threshold_one)
@@ -174,9 +190,20 @@ struct _PrefetchBackpatchContext
 
 #endif
 
+typedef enum _TestStubKind TestStubKind;
 typedef struct _StalkedLoop StalkedLoop;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _TestThreadSyncData TestThreadSyncData;
+typedef enum _BlockingCallPhase BlockingCallPhase;
+typedef struct _BlockingCallLoop BlockingCallLoop;
+typedef enum _TestWaitKind TestWaitKind;
+typedef struct _WaitLoop WaitLoop;
+
+enum _TestStubKind
+{
+  TEST_STUB_PLAIN,
+  TEST_STUB_IBT
+};
 
 struct _StalkedLoop
 {
@@ -200,17 +227,73 @@ struct _TestThreadSyncData
   gboolean * done;
 };
 
+enum _BlockingCallPhase
+{
+  BLOCKING_CALL_IDLE,
+  BLOCKING_CALL_ARMED,
+  BLOCKING_CALL_ENTERED,
+  BLOCKING_CALL_RELEASED
+};
+
+struct _BlockingCallLoop
+{
+  TestStalkerFixture * fixture;
+  GThread * thread;
+  volatile GumThreadId thread_id;
+  volatile gboolean stop;
+  volatile gboolean followed;
+  volatile guint iterations;
+  volatile guint target_runs;
+  volatile guint compilations;
+  volatile guint32 phase;
+  gpointer blocker;
+};
+
+enum _TestWaitKind
+{
+  TEST_WAIT_NONE,
+#ifndef HAVE_WINDOWS
+  TEST_WAIT_READ,
+#endif
+  TEST_WAIT_SLEEP,
+  TEST_WAIT_CONDITION
+};
+
+struct _WaitLoop
+{
+  TestWaitKind kind;
+  volatile GumThreadId thread_id;
+  volatile gboolean stop;
+  volatile guint iterations;
+#ifndef HAVE_WINDOWS
+  gint pipe_fds[2];
+#endif
+  GMutex mutex;
+  GCond cond;
+  guint wakeups;
+};
+
 static gpointer run_stalked_briefly (gpointer data);
 static gpointer run_stalked_loop (gpointer data);
 #ifdef HAVE_LINUX
 static gpointer run_spawned_thread (gpointer data);
 #endif
 static gpointer run_stalked_into_termination (gpointer data);
+static void test_unfollow_of_looping_thread (TestStalkerFixture * fixture,
+    TestWaitKind kind);
+static void wait_loop_init (WaitLoop * self, TestWaitKind kind);
+static void wait_loop_clear (WaitLoop * self);
+static void wait_loop_step (WaitLoop * self);
+static void wait_loop_wake (WaitLoop * self);
+static gpointer run_wait_loop (gpointer data);
+static void wait_loop_wait (WaitLoop * self);
 static void patch_code (gpointer code, gconstpointer new_code, gsize size);
 static void do_patch_instruction (gpointer mem, gpointer user_data);
 #ifndef HAVE_WINDOWS
 static void pretend_workload (const GumMemoryRange * runner_range);
 #endif
+static void test_call_through_stub (TestStalkerFixture * fixture,
+    TestStubKind kind);
 static void insert_extra_increment_after_xor (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void store_xax (GumCpuContext * cpu_context, gpointer user_data);
@@ -236,6 +319,28 @@ static void modify_to_return_true_on_subsequent_transform (
     GumStalkerIterator * iterator, GumStalkerOutput * output,
     gpointer user_data);
 static void add_n_return_value_increments (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void put_n_callouts (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void count_callout_invocation (GumCpuContext * cpu_context,
+    gpointer user_data);
+static void count_callout_release (gpointer data);
+static void blocking_call_loop_start (BlockingCallLoop * self,
+    TestStalkerFixture * fixture);
+static void blocking_call_loop_stop (BlockingCallLoop * self);
+static void blocking_call_loop_hold (BlockingCallLoop * self);
+static void blocking_call_loop_release (BlockingCallLoop * self);
+static void blocking_call_loop_await_compilations (BlockingCallLoop * self,
+    guint n);
+static void blocking_call_loop_await_unfollow (BlockingCallLoop * self);
+static gpointer blocking_call_loop_write_blocker (BlockingCallLoop * self);
+static gpointer run_blocking_call_loop (gpointer data);
+static void blocking_call_target (BlockingCallLoop * self);
+static void insert_blocking_call (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void test_forced_branch (TestStalkerFixture * fixture, guint8 jcc_opcode,
+    gboolean taken_naturally);
+static void force_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static StalkerTestFunc invoke_short_loop (TestStalkerFixture * fixture,
     GumEventType mask, gint arg);
@@ -525,6 +630,196 @@ run_stalked_into_termination (gpointer data)
   return NULL;
 }
 
+TESTCASE (unfollow_should_take_effect_in_chained_code)
+{
+  test_unfollow_of_looping_thread (fixture, TEST_WAIT_NONE);
+}
+
+#ifndef HAVE_WINDOWS
+
+TESTCASE (unfollow_should_take_effect_after_blocking_read)
+{
+  test_unfollow_of_looping_thread (fixture, TEST_WAIT_READ);
+}
+
+#endif
+
+TESTCASE (unfollow_should_take_effect_after_sleep)
+{
+  test_unfollow_of_looping_thread (fixture, TEST_WAIT_SLEEP);
+}
+
+TESTCASE (unfollow_should_take_effect_after_condition_wait)
+{
+  test_unfollow_of_looping_thread (fixture, TEST_WAIT_CONDITION);
+}
+
+static void
+test_unfollow_of_looping_thread (TestStalkerFixture * fixture,
+                                 TestWaitKind kind)
+{
+  WaitLoop loop;
+  GThread * thread;
+  guint i;
+  gint64 deadline;
+
+  wait_loop_init (&loop, kind);
+
+  thread = g_thread_new ("stalker-test-loop", run_wait_loop, &loop);
+  while (loop.thread_id == 0)
+    g_thread_yield ();
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+  g_usleep (10000);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    wait_loop_step (&loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  loop.stop = TRUE;
+  wait_loop_wake (&loop);
+  g_thread_join (thread);
+
+  wait_loop_clear (&loop);
+}
+
+static void
+wait_loop_init (WaitLoop * self,
+                TestWaitKind kind)
+{
+  self->kind = kind;
+  self->thread_id = 0;
+  self->stop = FALSE;
+  self->iterations = 0;
+#ifndef HAVE_WINDOWS
+  g_assert_cmpint (pipe (self->pipe_fds), ==, 0);
+#endif
+  g_mutex_init (&self->mutex);
+  g_cond_init (&self->cond);
+  self->wakeups = 0;
+}
+
+static void
+wait_loop_clear (WaitLoop * self)
+{
+  g_cond_clear (&self->cond);
+  g_mutex_clear (&self->mutex);
+#ifndef HAVE_WINDOWS
+  close (self->pipe_fds[1]);
+  close (self->pipe_fds[0]);
+#endif
+}
+
+static void
+wait_loop_step (WaitLoop * self)
+{
+  guint iterations = self->iterations;
+
+  wait_loop_wake (self);
+
+  while (self->iterations == iterations)
+    g_usleep (1000);
+}
+
+static void
+wait_loop_wake (WaitLoop * self)
+{
+  switch (self->kind)
+  {
+    case TEST_WAIT_NONE:
+    case TEST_WAIT_SLEEP:
+      break;
+#ifndef HAVE_WINDOWS
+    case TEST_WAIT_READ:
+    {
+      const guint8 byte = 0;
+
+      g_assert_cmpint (write (self->pipe_fds[1], &byte, sizeof (byte)), ==,
+          sizeof (byte));
+
+      break;
+    }
+#endif
+    case TEST_WAIT_CONDITION:
+      g_mutex_lock (&self->mutex);
+      self->wakeups++;
+      g_cond_signal (&self->cond);
+      g_mutex_unlock (&self->mutex);
+      break;
+  }
+}
+
+static gpointer
+run_wait_loop (gpointer data)
+{
+  WaitLoop * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  while (!self->stop)
+  {
+    wait_loop_wait (self);
+    self->iterations++;
+  }
+
+  return NULL;
+}
+
+GUM_NOINLINE static void
+wait_loop_wait (WaitLoop * self)
+{
+  switch (self->kind)
+  {
+    case TEST_WAIT_NONE:
+      break;
+#ifndef HAVE_WINDOWS
+    case TEST_WAIT_READ:
+    {
+      guint8 byte;
+
+      g_assert_cmpint (read (self->pipe_fds[0], &byte, sizeof (byte)), ==,
+          sizeof (byte));
+
+      break;
+    }
+#endif
+    case TEST_WAIT_SLEEP:
+      g_usleep (10000);
+      break;
+    case TEST_WAIT_CONDITION:
+      g_mutex_lock (&self->mutex);
+      while (self->wakeups == 0)
+        g_cond_wait (&self->cond, &self->mutex);
+      self->wakeups--;
+      g_mutex_unlock (&self->mutex);
+      break;
+  }
+}
+
+TESTCASE (unfollow_should_take_effect_after_call_from_transform)
+{
+  BlockingCallLoop loop;
+
+  blocking_call_loop_start (&loop, fixture);
+
+  blocking_call_loop_hold (&loop);
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  blocking_call_loop_release (&loop);
+
+  blocking_call_loop_await_unfollow (&loop);
+
+  blocking_call_loop_stop (&loop);
+}
+
 TESTCASE (self_modifying_code_should_be_detected_with_threshold_minus_one)
 {
   FlatFunc f;
@@ -807,6 +1102,105 @@ TESTCASE (exec)
   GUM_ASSERT_CMPADDR (ev->location, ==, func);
 }
 
+TESTCASE (exclusions_can_be_given_per_follow)
+{
+  const guint8 code[] =
+  {
+    0xe8, 0x01, 0x00, 0x00, 0x00, /* call func_a */
+    0xc3,                         /* ret         */
+    /* func_a: */
+    0xb8, 0x2a, 0x00, 0x00, 0x00, /* mov eax, 42 */
+    0xc3,                         /* ret         */
+  };
+  StalkerTestFunc func;
+  GumMemoryRange func_a_range;
+
+  func = (StalkerTestFunc) test_stalker_fixture_dup_code (fixture, code,
+      sizeof (code));
+  func_a_range.base_address = GUM_ADDRESS (fixture->code + 6);
+  func_a_range.size = 6;
+  fixture->sink->mask = GUM_EXEC;
+
+  fixture->transformer = gum_stalker_transformer_make_excluding (NULL,
+      &func_a_range, 1);
+  g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
+      ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 2);
+
+  g_clear_object (&fixture->transformer);
+  gum_fake_event_sink_reset (fixture->sink);
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
+      ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 4);
+}
+
+TESTCASE (call_through_stub_into_excluded_range_should_run_natively)
+{
+  test_call_through_stub (fixture, TEST_STUB_PLAIN);
+}
+
+TESTCASE (call_through_ibt_plt_into_excluded_range_should_run_natively)
+{
+  test_call_through_stub (fixture, TEST_STUB_IBT);
+}
+
+static void
+test_call_through_stub (TestStalkerFixture * fixture,
+                        TestStubKind kind)
+{
+  static gpointer stub_slot;
+  GumAddressSpec spec;
+  gsize page_size;
+  guint8 * code;
+  GumX86Writer cw;
+  const gchar * stub_lbl = "stub";
+  const guint8 endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
+  gpointer func_a;
+  GumMemoryRange func_a_range;
+  StalkerTestFunc func;
+
+  spec.near_address = &stub_slot;
+  spec.max_distance = G_MAXINT32 / 2;
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate_near (&spec, page_size, page_size, GUM_PAGE_RW);
+  gum_x86_writer_init (&cw, code);
+
+  gum_x86_writer_put_call_near_label (&cw, stub_lbl);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_put_label (&cw, stub_lbl);
+  if (kind == TEST_STUB_IBT)
+  {
+    gum_x86_writer_put_bytes (&cw, endbr64, sizeof (endbr64));
+    gum_x86_writer_put_u8 (&cw, 0xf2);
+  }
+  gum_x86_writer_put_jmp_near_ptr (&cw, GUM_ADDRESS (&stub_slot));
+
+  func_a = gum_x86_writer_cur (&cw);
+  gum_x86_writer_put_mov_reg_u32 (&cw, GUM_X86_EAX, 42);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  gum_memory_mark_code (code, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+
+  stub_slot = func_a;
+
+  func_a_range.base_address = GUM_ADDRESS (func_a);
+  func_a_range.size = 6;
+  gum_stalker_exclude (fixture->stalker, &func_a_range);
+
+  func = GUM_POINTER_TO_FUNCPTR (StalkerTestFunc, code);
+
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
+      ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 2);
+
+  gum_memory_free (code, page_size);
+}
+
 TESTCASE (call_depth)
 {
   const guint8 code[] =
@@ -1032,6 +1426,8 @@ store_xax (GumCpuContext * cpu_context,
 
 static void store_user_data_reg (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void read_released_user_data_reg (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void store_user_data_reg_with_callout (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void store_r12_and_r13 (GumCpuContext * cpu_context,
@@ -1099,6 +1495,50 @@ TESTCASE (user_data_reg_should_not_clobber_target_registers)
       ==, 42);
 }
 
+#if GLIB_SIZEOF_VOID_P == 8
+static const guint8 both_regs_code[] = {
+  0x90,                                     /* nop                */
+  0x41, 0x54,                               /* push r12           */
+  0x41, 0x55,                               /* push r13           */
+  0x49, 0xc7, 0xc4, 0x28, 0x00, 0x00, 0x00, /* mov r12, 40        */
+  0x49, 0xc7, 0xc5, 0x02, 0x00, 0x00, 0x00, /* mov r13, 2         */
+  0x4b, 0x8d, 0x04, 0x2c,                   /* lea rax, [r12+r13] */
+  0x41, 0x5d,                               /* pop r13            */
+  0x41, 0x5c,                               /* pop r12            */
+  0xc3                                      /* ret                */
+};
+#else
+static const guint8 both_regs_code[] = {
+  0x90,                                     /* nop                */
+  0x56,                                     /* push esi           */
+  0x57,                                     /* push edi           */
+  0xbe, 0x28, 0x00, 0x00, 0x00,             /* mov esi, 40        */
+  0xbf, 0x02, 0x00, 0x00, 0x00,             /* mov edi, 2         */
+  0x8d, 0x04, 0x3e,                         /* lea eax, [esi+edi] */
+  0x5f,                                     /* pop edi            */
+  0x5e,                                     /* pop esi            */
+  0xc3                                      /* ret                */
+};
+#endif
+
+TESTCASE (user_data_reg_should_yield_to_insn_touching_both_regs)
+{
+  static guint64 slots[2];
+  StalkerTestFunc func;
+
+  slots[1] = 0;
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      store_user_data_reg, slots, NULL);
+
+  func = (StalkerTestFunc) test_stalker_fixture_dup_code (fixture,
+      both_regs_code, sizeof (both_regs_code));
+  fixture->sink->mask = GUM_NOTHING;
+  g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
+      ==, 42);
+
+  g_assert_cmphex (slots[1], ==, GPOINTER_TO_SIZE (slots));
+}
+
 static void
 store_user_data_reg (GumStalkerIterator * iterator,
                      GumStalkerOutput * output,
@@ -1113,6 +1553,80 @@ store_user_data_reg (GumStalkerIterator * iterator,
 
     gum_x86_writer_put_mov_reg_offset_ptr_reg (output->writer.x86,
         writer_reg, 8, writer_reg);
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+#if GLIB_SIZEOF_VOID_P == 8
+# define GUM_TEST_WRITER_REG_A GUM_X86_R12
+# define GUM_TEST_WRITER_REG_B GUM_X86_R13
+static const guint8 released_user_data_reg_code[] = {
+  0x41, 0x54,
+  0x41, 0x55,
+  0x49, 0xc7, 0xc4, 0x1b, 0x00, 0x00, 0x00,
+  0x49, 0xc7, 0xc5, 0x1c, 0x00, 0x00, 0x00,
+  0x90,
+  0x41, 0x5d,
+  0x41, 0x5c,
+  0xc3
+};
+#else
+# define GUM_TEST_WRITER_REG_A GUM_X86_ESI
+# define GUM_TEST_WRITER_REG_B GUM_X86_EDI
+static const guint8 released_user_data_reg_code[] = {
+  0x56,
+  0x57,
+  0xbe, 0x1b, 0x00, 0x00, 0x00,
+  0xbf, 0x1c, 0x00, 0x00, 0x00,
+  0x90,
+  0x5f,
+  0x5e,
+  0xc3
+};
+#endif
+
+TESTCASE (user_data_reg_should_hold_target_value_once_released)
+{
+  GumX86Reg reg = GUM_X86_NONE;
+  StalkerTestFunc func;
+  gint ret;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      read_released_user_data_reg, &reg, NULL);
+
+  func = (StalkerTestFunc) test_stalker_fixture_dup_code (fixture,
+      released_user_data_reg_code, sizeof (released_user_data_reg_code));
+  user_data_code_start = GPOINTER_TO_SIZE (fixture->code);
+  user_data_code_end =
+      user_data_code_start + sizeof (released_user_data_reg_code);
+  fixture->sink->mask = GUM_NOTHING;
+  ret = test_stalker_fixture_follow_and_invoke (fixture, func, 0);
+
+  g_assert_true (reg == GUM_TEST_WRITER_REG_A || reg == GUM_TEST_WRITER_REG_B);
+  g_assert_cmphex (ret, ==, (reg == GUM_TEST_WRITER_REG_B) ? 0x1c : 0x1b);
+}
+
+static void
+read_released_user_data_reg (GumStalkerIterator * iterator,
+                             GumStalkerOutput * output,
+                             gpointer user_data)
+{
+  GumX86Reg * reg = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    gsize address = insn->address;
+
+    if (address >= user_data_code_start && address < user_data_code_end &&
+        insn->id == X86_INS_NOP)
+    {
+      *reg = gum_x86_reg_from_capstone (
+          gum_stalker_iterator_get_user_data_reg (iterator));
+      gum_stalker_iterator_release_user_data_reg (iterator);
+      gum_x86_writer_put_mov_reg_reg (output->writer.x86, GUM_X86_XAX, *reg);
+    }
+
     gum_stalker_iterator_keep (iterator);
   }
 }
@@ -1716,6 +2230,375 @@ add_n_return_value_increments (GumStalkerIterator * iterator,
       {
         gum_x86_writer_put_inc_reg (output->writer.x86, GUM_X86_EAX);
       }
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+TESTCASE (invalidation_should_release_callouts_of_grown_block)
+{
+  GetMagicNumberFunc get_magic_number;
+  CalloutInvalidationContext ctx;
+
+  get_magic_number = GUM_POINTER_TO_FUNCPTR (GetMagicNumberFunc,
+      test_stalker_fixture_dup_code (fixture, get_magic_number_code,
+          sizeof (get_magic_number_code)));
+
+  ctx.target_function = get_magic_number;
+  ctx.num_callouts = 0;
+  ctx.num_callouts_put = 0;
+  ctx.num_callouts_invoked = 0;
+  ctx.num_callouts_released = 0;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      put_n_callouts, &ctx, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+
+  g_assert_cmpint (get_magic_number (), ==, 42);
+
+  ctx.num_callouts = 2;
+  gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+  g_assert_cmpint (get_magic_number (), ==, 42);
+
+  gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+  g_assert_cmpint (get_magic_number (), ==, 42);
+
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (ctx.num_callouts_invoked, ==, 4);
+  g_assert_cmpuint (ctx.num_callouts_released, ==, ctx.num_callouts_put);
+}
+
+static void
+put_n_callouts (GumStalkerIterator * iterator,
+                GumStalkerOutput * output,
+                gpointer user_data)
+{
+  CalloutInvalidationContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == GPOINTER_TO_SIZE (ctx->target_function))
+    {
+      guint callout_index;
+
+      for (callout_index = 0; callout_index != ctx->num_callouts;
+          callout_index++)
+      {
+        gum_stalker_iterator_put_callout (iterator, count_callout_invocation,
+            ctx, count_callout_release);
+        ctx->num_callouts_put++;
+      }
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+count_callout_invocation (GumCpuContext * cpu_context,
+                          gpointer user_data)
+{
+  CalloutInvalidationContext * ctx = user_data;
+
+  ctx->num_callouts_invoked++;
+}
+
+static void
+count_callout_release (gpointer data)
+{
+  CalloutInvalidationContext * ctx = data;
+
+  ctx->num_callouts_released++;
+}
+
+TESTCASE (invalidation_should_leave_next_block_intact)
+{
+  const guint8 code[] = {
+    0x90,                         /* nop         */
+    0xeb, 0x00,                   /* jmp short +0 */
+    0xb8, 0x2a, 0x00, 0x00, 0x00, /* mov eax, 42 */
+    0xc3,                         /* ret         */
+  };
+  guint8 * jump_to_magic_number_code;
+  GetMagicNumberFunc jump_to_magic_number, get_magic_number;
+
+  jump_to_magic_number_code =
+      test_stalker_fixture_dup_code (fixture, code, sizeof (code));
+  jump_to_magic_number = GUM_POINTER_TO_FUNCPTR (GetMagicNumberFunc,
+      jump_to_magic_number_code);
+  get_magic_number = GUM_POINTER_TO_FUNCPTR (GetMagicNumberFunc,
+      jump_to_magic_number_code + 3);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+
+  g_assert_cmpint (jump_to_magic_number (), ==, 42);
+
+  gum_stalker_invalidate (fixture->stalker, jump_to_magic_number);
+  g_assert_cmpint (get_magic_number (), ==, 42);
+
+  gum_stalker_unfollow_me (fixture->stalker);
+}
+
+TESTCASE (invalidation_should_leave_pending_return_intact)
+{
+  BlockingCallLoop loop;
+
+  blocking_call_loop_start (&loop, fixture);
+
+  blocking_call_loop_hold (&loop);
+  gum_stalker_invalidate_for_thread (fixture->stalker, loop.thread_id,
+      blocking_call_target);
+  blocking_call_loop_release (&loop);
+
+  blocking_call_loop_await_compilations (&loop, 2);
+
+  blocking_call_loop_stop (&loop);
+}
+
+static void
+blocking_call_loop_start (BlockingCallLoop * self,
+                          TestStalkerFixture * fixture)
+{
+  self->fixture = fixture;
+  self->thread_id = 0;
+  self->stop = FALSE;
+  self->followed = FALSE;
+  self->iterations = 0;
+  self->target_runs = 0;
+  self->compilations = 0;
+  self->phase = BLOCKING_CALL_IDLE;
+  self->blocker = blocking_call_loop_write_blocker (self);
+
+  self->thread = g_thread_new ("stalker-test-blocking-call",
+      run_blocking_call_loop, self);
+  while (self->thread_id == 0)
+    g_usleep (1000);
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      insert_blocking_call, self, NULL);
+  gum_stalker_follow (fixture->stalker, self->thread_id,
+      fixture->transformer, NULL);
+
+  blocking_call_loop_await_compilations (self, 1);
+  while (!self->followed)
+    g_usleep (1000);
+}
+
+static void
+blocking_call_loop_stop (BlockingCallLoop * self)
+{
+  guint iterations = self->iterations;
+
+  while (self->iterations == iterations)
+    g_usleep (1000);
+
+  self->stop = TRUE;
+  g_thread_join (self->thread);
+
+  g_assert_cmpuint (self->target_runs, ==, self->iterations);
+
+  while (gum_stalker_garbage_collect (self->fixture->stalker))
+    g_usleep (10000);
+
+  gum_memory_free (self->blocker, gum_query_page_size ());
+}
+
+static void
+blocking_call_loop_hold (BlockingCallLoop * self)
+{
+  self->phase = BLOCKING_CALL_ARMED;
+
+  while (self->phase != BLOCKING_CALL_ENTERED)
+    g_usleep (1000);
+}
+
+static void
+blocking_call_loop_release (BlockingCallLoop * self)
+{
+  self->phase = BLOCKING_CALL_RELEASED;
+}
+
+static void
+blocking_call_loop_await_compilations (BlockingCallLoop * self,
+                                       guint n)
+{
+  while (self->compilations < n)
+    g_usleep (1000);
+}
+
+static void
+blocking_call_loop_await_unfollow (BlockingCallLoop * self)
+{
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (self->followed && g_get_monotonic_time () < deadline)
+    g_usleep (1000);
+
+  g_assert_false (self->followed);
+}
+
+static gpointer
+blocking_call_loop_write_blocker (BlockingCallLoop * self)
+{
+  gsize page_size;
+  gpointer code;
+  GumX86Writer cw;
+  const gchar * wait_lbl = "wait";
+  const gchar * done_lbl = "done";
+
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  gum_x86_writer_init (&cw, code);
+
+  gum_x86_writer_put_pushfx (&cw);
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XCX);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX,
+      GUM_ADDRESS (&self->phase));
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (&cw, GUM_X86_ECX, GUM_X86_XAX, 0);
+  gum_x86_writer_put_cmp_reg_i32 (&cw, GUM_X86_ECX, BLOCKING_CALL_ARMED);
+  gum_x86_writer_put_jcc_short_label (&cw, X86_INS_JNE, done_lbl, GUM_NO_HINT);
+  gum_x86_writer_put_mov_reg_offset_ptr_u32 (&cw, GUM_X86_XAX, 0,
+      BLOCKING_CALL_ENTERED);
+  gum_x86_writer_put_label (&cw, wait_lbl);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (&cw, GUM_X86_ECX, GUM_X86_XAX, 0);
+  gum_x86_writer_put_cmp_reg_i32 (&cw, GUM_X86_ECX, BLOCKING_CALL_ENTERED);
+  gum_x86_writer_put_jcc_short_label (&cw, X86_INS_JE, wait_lbl, GUM_NO_HINT);
+  gum_x86_writer_put_label (&cw, done_lbl);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XCX);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_popfx (&cw);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  gum_memory_mark_code (code, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+
+  return code;
+}
+
+static gpointer
+run_blocking_call_loop (gpointer data)
+{
+  BlockingCallLoop * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  while (!self->stop)
+  {
+    blocking_call_target (self);
+    self->followed = gum_stalker_is_following_me (self->fixture->stalker);
+    self->iterations++;
+  }
+
+  return NULL;
+}
+
+GUM_NOINLINE static void
+blocking_call_target (BlockingCallLoop * self)
+{
+  self->target_runs++;
+}
+
+static void
+insert_blocking_call (GumStalkerIterator * iterator,
+                      GumStalkerOutput * output,
+                      gpointer user_data)
+{
+  BlockingCallLoop * self = user_data;
+  GumX86Writer * cw = output->writer.x86;
+  guint i;
+  const cs_insn * insn;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == GUM_ADDRESS (blocking_call_target))
+    {
+      gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+          -GUM_RED_ZONE_SIZE);
+      gum_x86_writer_put_call_address (cw, GUM_ADDRESS (self->blocker));
+      gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+          GUM_RED_ZONE_SIZE);
+
+      self->compilations++;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+TESTCASE (conditional_branch_can_be_forced)
+{
+  test_forced_branch (fixture, 0x74, TRUE);
+  test_forced_branch (fixture, 0x75, FALSE);
+}
+
+static void
+test_forced_branch (TestStalkerFixture * fixture,
+                    guint8 jcc_opcode,
+                    gboolean taken_naturally)
+{
+  const guint8 code[] =
+  {
+    0x31, 0xc0,                   /* xor eax, eax */
+    jcc_opcode, 0x06,             /* jcc taken    */
+    0xb8, 0x01, 0x00, 0x00, 0x00, /* mov eax, 1   */
+    0xc3,                         /* ret          */
+    /* taken: */
+    0xb8, 0x02, 0x00, 0x00, 0x00, /* mov eax, 2   */
+    0xc3,                         /* ret          */
+  };
+  FlatFunc func;
+  guint8 * branch;
+  BranchForcingContext ctx;
+  guint i;
+
+  func = GUM_POINTER_TO_FUNCPTR (FlatFunc,
+      test_stalker_fixture_dup_code (fixture, code, sizeof (code)));
+
+  g_assert_cmpuint (func (), ==, taken_naturally ? 2 : 1);
+
+  branch = fixture->code + 2;
+  ctx.branch = GUM_ADDRESS (branch);
+  ctx.target = taken_naturally ? branch + 2 : branch + 8;
+  ctx.num_target_blocks = 0;
+
+  g_clear_object (&fixture->transformer);
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      force_branch, &ctx, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  for (i = 0; i != 3; i++)
+    g_assert_cmpuint (func (), ==, taken_naturally ? 1 : 2);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (ctx.num_target_blocks, ==, 1);
+}
+
+static void
+force_branch (GumStalkerIterator * iterator,
+              GumStalkerOutput * output,
+              gpointer user_data)
+{
+  BranchForcingContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == GUM_ADDRESS (ctx->target))
+      ctx->num_target_blocks++;
+
+    if (insn->address == ctx->branch)
+    {
+      gum_stalker_iterator_put_chaining_jump (iterator, ctx->target);
+      continue;
     }
 
     gum_stalker_iterator_keep (iterator);

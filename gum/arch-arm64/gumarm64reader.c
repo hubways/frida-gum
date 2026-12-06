@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2015-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -8,6 +8,7 @@
 
 #include <capstone.h>
 
+static gboolean gum_is_add_imm_to_self (const cs_insn * insn, arm64_reg reg);
 static gboolean gum_is_bl_imm (guint32 insn);
 
 gpointer
@@ -43,12 +44,33 @@ gpointer
 gum_arm64_reader_try_get_relative_jump_target (gconstpointer address)
 {
   gpointer result = NULL;
+  cs_insn * insn;
+
+  insn = gum_arm64_reader_disassemble_instruction_at (address);
+  if (insn == NULL)
+    return NULL;
+
+  if (insn->id == ARM64_INS_B)
+    result = GSIZE_TO_POINTER (insn->detail->arm64.operands[0].imm);
+
+  cs_free (insn, 1);
+
+  return result;
+}
+
+gpointer
+gum_arm64_reader_try_get_indirect_jump_target (gconstpointer address)
+{
+  gpointer result = NULL;
   csh capstone;
   cs_insn * insn;
   const uint8_t * code;
   size_t size;
   uint64_t pc;
   const cs_arm64_op * ops;
+  arm64_reg base_reg;
+  GumAddress slot;
+  arm64_reg target_reg;
 
   cs_arch_register_arm64 ();
   cs_open (CS_ARCH_ARM64, GUM_DEFAULT_CS_ENDIAN, &capstone);
@@ -57,7 +79,7 @@ gum_arm64_reader_try_get_relative_jump_target (gconstpointer address)
   insn = cs_malloc (capstone);
 
   code = address;
-  size = 16;
+  size = 5 * 4;
   pc = GPOINTER_TO_SIZE (address);
 
 #define GUM_DISASM_NEXT() \
@@ -70,58 +92,53 @@ gum_arm64_reader_try_get_relative_jump_target (gconstpointer address)
 #define GUM_CHECK_OP_TYPE(n, t) \
     if (ops[n].type != G_PASTE (ARM64_OP_, t)) \
       goto beach
-#define GUM_CHECK_OP_REG(n, r) \
-    if (ops[n].reg != G_PASTE (ARM64_REG_, r)) \
-      goto beach
-#define GUM_CHECK_OP_MEM(n, b, i, d) \
-    if (ops[n].mem.base != G_PASTE (ARM64_REG_, b)) \
-      goto beach; \
-    if (ops[n].mem.index != G_PASTE (ARM64_REG_, i)) \
-      goto beach; \
-    if (ops[n].mem.disp != d) \
-      goto beach
 
   GUM_DISASM_NEXT ();
+  if (insn->id == ARM64_INS_BTI)
+  {
+    GUM_DISASM_NEXT ();
+  }
+
+  GUM_CHECK_ID (ADRP);
+  base_reg = ops[0].reg;
+  slot = ops[1].imm;
+
+  GUM_DISASM_NEXT ();
+  if (gum_is_add_imm_to_self (insn, base_reg))
+  {
+    slot += ops[2].imm;
+    GUM_DISASM_NEXT ();
+  }
+
+  GUM_CHECK_ID (LDR);
+  GUM_CHECK_OP_TYPE (1, MEM);
+  if (ops[1].mem.base != base_reg || ops[1].mem.index != ARM64_REG_INVALID)
+    goto beach;
+  target_reg = ops[0].reg;
+  slot += ops[1].mem.disp;
+
+  GUM_DISASM_NEXT ();
+  if (gum_is_add_imm_to_self (insn, base_reg))
+  {
+    GUM_DISASM_NEXT ();
+  }
 
   switch (insn->id)
   {
-    case ARM64_INS_B:
-      result = GSIZE_TO_POINTER (ops[0].imm);
+    case ARM64_INS_BR:
+    case ARM64_INS_BRAAZ:
       break;
-#ifdef HAVE_DARWIN
-    case ARM64_INS_ADRP:
-    {
-      GumAddress target;
-
-      GUM_CHECK_OP_REG (0, X17);
-      target = ops[1].imm;
-
-      GUM_DISASM_NEXT ();
-      GUM_CHECK_ID (ADD);
-      GUM_CHECK_OP_REG (0, X17);
-      GUM_CHECK_OP_REG (1, X17);
-      GUM_CHECK_OP_TYPE (2, IMM);
-      target += ops[2].imm;
-
-      GUM_DISASM_NEXT ();
-      GUM_CHECK_ID (LDR);
-      GUM_CHECK_OP_REG (0, X16);
-      GUM_CHECK_OP_TYPE (1, MEM);
-      GUM_CHECK_OP_MEM (1, X17, INVALID, 0);
-
-      GUM_DISASM_NEXT ();
-      GUM_CHECK_ID (BRAA);
-      GUM_CHECK_OP_REG (0, X16);
-      GUM_CHECK_OP_REG (1, X17);
-
-      result = *((gpointer *) GSIZE_TO_POINTER (target));
-
+    case ARM64_INS_BRAA:
+      if (ops[1].reg != base_reg)
+        goto beach;
       break;
-    }
-#endif
     default:
-      break;
+      goto beach;
   }
+  if (ops[0].reg != target_reg)
+    goto beach;
+
+  result = *((gpointer *) GSIZE_TO_POINTER (slot));
 
 beach:
   cs_free (insn, 1);
@@ -146,6 +163,18 @@ gum_arm64_reader_disassemble_instruction_at (gconstpointer address)
   cs_close (&capstone);
 
   return insn;
+}
+
+static gboolean
+gum_is_add_imm_to_self (const cs_insn * insn,
+                        arm64_reg reg)
+{
+  const cs_arm64_op * ops = insn->detail->arm64.operands;
+
+  return insn->id == ARM64_INS_ADD &&
+      ops[0].reg == reg &&
+      ops[1].reg == reg &&
+      ops[2].type == ARM64_OP_IMM;
 }
 
 static gboolean

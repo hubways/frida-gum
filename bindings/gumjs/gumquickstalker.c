@@ -15,11 +15,20 @@
 #define GUM_QUICK_TYPE_TRANSFORMER (gum_quick_transformer_get_type ())
 #define GUM_QUICK_TRANSFORMER_CAST(obj) ((GumQuickTransformer *) (obj))
 
+typedef struct _GumQuickFollowAnchor GumQuickFollowAnchor;
 typedef struct _GumQuickTransformer GumQuickTransformer;
 typedef struct _GumQuickTransformerClass GumQuickTransformerClass;
 typedef struct _GumQuickIterator GumQuickIterator;
 typedef struct _GumQuickCallout GumQuickCallout;
 typedef struct _GumQuickCallProbe GumQuickCallProbe;
+
+struct _GumQuickFollowAnchor
+{
+  JSValue arguments;
+  GPtrArray * cmodules;
+
+  GumQuickCore * core;
+};
 
 struct _GumQuickTransformer
 {
@@ -91,6 +100,12 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_flush)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_garbage_collect)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_exclude)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_follow)
+static GumQuickFollowAnchor * gum_quick_follow_anchor_new (
+    GumQuickStalker * parent, GumQuickArgs * args, gconstpointer transform,
+    gconstpointer on_event);
+static void gum_quick_follow_anchor_free (GumQuickFollowAnchor * self);
+static void gum_quick_follow_anchor_hold_cmodule (GumQuickFollowAnchor * self,
+    GumQuickCModule * cmodule, gconstpointer code);
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_unfollow)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_invalidate)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_add_call_probe)
@@ -116,8 +131,10 @@ GUMJS_DECLARE_GETTER (gumjs_default_iterator_get_memory_access)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_next)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_keep)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_put_callout)
+GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_put_chaining_jump)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_put_chaining_return)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_get_user_data_reg)
+GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_release_user_data_reg)
 
 static JSValue gum_quick_special_iterator_new (GumQuickStalker * parent,
     GumQuickSpecialIterator ** iterator);
@@ -128,8 +145,10 @@ GUMJS_DECLARE_GETTER (gumjs_special_iterator_get_memory_access)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_next)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_keep)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_put_callout)
+GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_put_chaining_jump)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_put_chaining_return)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_get_user_data_reg)
+GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_release_user_data_reg)
 
 static void gum_quick_callout_free (GumQuickCallout * callout);
 static void gum_quick_callout_on_invoke (GumCpuContext * cpu_context,
@@ -205,9 +224,13 @@ static const JSCFunctionListEntry gumjs_default_iterator_entries[] =
   JS_CFUNC_DEF ("next", 0, gumjs_default_iterator_next),
   JS_CFUNC_DEF ("keep", 0, gumjs_default_iterator_keep),
   JS_CFUNC_DEF ("putCallout", 0, gumjs_default_iterator_put_callout),
+  JS_CFUNC_DEF ("putChainingJump", 0,
+      gumjs_default_iterator_put_chaining_jump),
   JS_CFUNC_DEF ("putChainingReturn", 0,
       gumjs_default_iterator_put_chaining_return),
   JS_CFUNC_DEF ("getUserDataReg", 0, gumjs_default_iterator_get_user_data_reg),
+  JS_CFUNC_DEF ("releaseUserDataReg", 0,
+      gumjs_default_iterator_release_user_data_reg),
 };
 
 static const JSClassDef gumjs_special_iterator_def =
@@ -223,9 +246,13 @@ static const JSCFunctionListEntry gumjs_special_iterator_entries[] =
   JS_CFUNC_DEF ("next", 0, gumjs_special_iterator_next),
   JS_CFUNC_DEF ("keep", 0, gumjs_special_iterator_keep),
   JS_CFUNC_DEF ("putCallout", 0, gumjs_special_iterator_put_callout),
+  JS_CFUNC_DEF ("putChainingJump", 0,
+      gumjs_special_iterator_put_chaining_jump),
   JS_CFUNC_DEF ("putChainingReturn", 0,
       gumjs_special_iterator_put_chaining_return),
   JS_CFUNC_DEF ("getUserDataReg", 0, gumjs_special_iterator_get_user_data_reg),
+  JS_CFUNC_DEF ("releaseUserDataReg", 0,
+      gumjs_special_iterator_release_user_data_reg),
 };
 
 static const JSClassExoticMethods gumjs_probe_args_exotic_methods =
@@ -246,6 +273,7 @@ _gum_quick_stalker_init (GumQuickStalker * self,
                          JSValue ns,
                          GumQuickCodeWriter * writer,
                          GumQuickInstruction * instruction,
+                         GumQuickCModule * cmodule,
                          GumQuickCore * core)
 {
   JSContext * ctx = core->ctx;
@@ -253,6 +281,7 @@ _gum_quick_stalker_init (GumQuickStalker * self,
 
   self->writer = writer;
   self->instruction = instruction;
+  self->cmodule = cmodule;
   self->core = core;
 
   self->stalker = NULL;
@@ -530,6 +559,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   GumStalkerTransformerCallback transformer_callback_c;
   GumQuickEventSinkOptions so;
   gpointer user_data;
+  GArray * exclusions;
   GumStalkerTransformer * transformer;
   GumEventSink * sink;
 
@@ -541,9 +571,10 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   so.queue_capacity = parent->queue_capacity;
   so.queue_drain_interval = parent->queue_drain_interval;
 
-  if (!_gum_quick_args_parse (args, "ZF*?uF?F?pp", &thread_id,
+  if (!_gum_quick_args_parse (args, "ZF*?uF?F?ppR", &thread_id,
       &transformer_callback_js, &transformer_callback_c, &so.event_mask,
-      &so.on_receive, &so.on_call_summary, &so.on_event, &user_data))
+      &so.on_receive, &so.on_call_summary, &so.on_event, &user_data,
+      &exclusions))
     return JS_EXCEPTION;
 
   so.user_data = user_data;
@@ -569,6 +600,29 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     transformer = NULL;
   }
 
+  if (exclusions->len != 0)
+  {
+    GumStalkerTransformer * excluding_transformer;
+
+    excluding_transformer = gum_stalker_transformer_make_excluding (
+        transformer, (const GumMemoryRange *) exclusions->data,
+        exclusions->len);
+    g_clear_object (&transformer);
+    transformer = excluding_transformer;
+  }
+
+  if (transformer_callback_c != NULL || so.on_event != NULL)
+  {
+    if (transformer == NULL)
+      transformer = gum_stalker_transformer_make_default ();
+
+    g_object_set_data_full (G_OBJECT (transformer), "anchor",
+        gum_quick_follow_anchor_new (parent, args,
+            GUM_FUNCPTR_TO_POINTER (transformer_callback_c),
+            GUM_FUNCPTR_TO_POINTER (so.on_event)),
+        (GDestroyNotify) gum_quick_follow_anchor_free);
+  }
+
   sink = gum_quick_event_sink_new (ctx, &so);
 
   if (thread_id == gum_process_get_current_thread_id ())
@@ -590,6 +644,63 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   }
 
   return JS_UNDEFINED;
+}
+
+static GumQuickFollowAnchor *
+gum_quick_follow_anchor_new (GumQuickStalker * parent,
+                             GumQuickArgs * args,
+                             gconstpointer transform,
+                             gconstpointer on_event)
+{
+  GumQuickFollowAnchor * anchor;
+  JSContext * ctx = args->ctx;
+  int i;
+
+  anchor = g_slice_new (GumQuickFollowAnchor);
+
+  anchor->arguments = JS_NewArray (ctx);
+  for (i = 0; i != args->count; i++)
+  {
+    JS_SetPropertyUint32 (ctx, anchor->arguments, i,
+        JS_DupValue (ctx, args->elements[i]));
+  }
+
+  anchor->cmodules = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) _gum_quick_cmodule_entry_unref);
+  gum_quick_follow_anchor_hold_cmodule (anchor, parent->cmodule, transform);
+  gum_quick_follow_anchor_hold_cmodule (anchor, parent->cmodule, on_event);
+
+  anchor->core = parent->core;
+
+  return anchor;
+}
+
+static void
+gum_quick_follow_anchor_free (GumQuickFollowAnchor * self)
+{
+  GumQuickCore * core = self->core;
+  GumQuickScope scope;
+
+  _gum_quick_scope_enter (&scope, core);
+
+  g_ptr_array_unref (self->cmodules);
+  JS_FreeValue (core->ctx, self->arguments);
+
+  _gum_quick_scope_leave (&scope);
+
+  g_slice_free (GumQuickFollowAnchor, self);
+}
+
+static void
+gum_quick_follow_anchor_hold_cmodule (GumQuickFollowAnchor * self,
+                                      GumQuickCModule * cmodule,
+                                      gconstpointer code)
+{
+  GumQuickCModuleEntry * entry;
+
+  entry = _gum_quick_cmodule_find_entry (cmodule, code);
+  if (entry != NULL)
+    g_ptr_array_add (self->cmodules, _gum_quick_cmodule_entry_ref (entry));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_stalker_unfollow)
@@ -1040,6 +1151,30 @@ gum_quick_stalker_iterator_get_user_data_reg (GumQuickIterator * self,
 }
 
 static JSValue
+gum_quick_stalker_iterator_release_user_data_reg (GumQuickIterator * self,
+                                                  JSContext * ctx)
+{
+  gum_stalker_iterator_release_user_data_reg (self->handle);
+
+  return JS_UNDEFINED;
+}
+
+static JSValue
+gum_quick_stalker_iterator_put_chaining_jump (GumQuickIterator * self,
+                                              JSContext * ctx,
+                                              GumQuickArgs * args)
+{
+  gpointer target;
+
+  if (!_gum_quick_args_parse (args, "p", &target))
+    return JS_EXCEPTION;
+
+  gum_stalker_iterator_put_chaining_jump (self->handle, target);
+
+  return JS_UNDEFINED;
+}
+
+static JSValue
 gum_quick_stalker_iterator_put_chaining_return (GumQuickIterator * self,
                                                 JSContext * ctx)
 {
@@ -1167,6 +1302,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_default_iterator_put_callout)
   return gum_quick_stalker_iterator_put_callout (&self->iterator, ctx, args);
 }
 
+GUMJS_DEFINE_FUNCTION (gumjs_default_iterator_put_chaining_jump)
+{
+  GumQuickDefaultIterator * self;
+
+  if (!gum_quick_default_iterator_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  return gum_quick_stalker_iterator_put_chaining_jump (&self->iterator, ctx,
+      args);
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_default_iterator_put_chaining_return)
 {
   GumQuickDefaultIterator * self;
@@ -1185,6 +1331,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_default_iterator_get_user_data_reg)
     return JS_EXCEPTION;
 
   return gum_quick_stalker_iterator_get_user_data_reg (&self->iterator, ctx);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_default_iterator_release_user_data_reg)
+{
+  GumQuickDefaultIterator * self;
+
+  if (!gum_quick_default_iterator_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  return gum_quick_stalker_iterator_release_user_data_reg (&self->iterator,
+      ctx);
 }
 
 static JSValue
@@ -1306,6 +1463,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_special_iterator_put_callout)
   return gum_quick_stalker_iterator_put_callout (&self->iterator, ctx, args);
 }
 
+GUMJS_DEFINE_FUNCTION (gumjs_special_iterator_put_chaining_jump)
+{
+  GumQuickSpecialIterator * self;
+
+  if (!gum_quick_special_iterator_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  return gum_quick_stalker_iterator_put_chaining_jump (&self->iterator, ctx,
+      args);
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_special_iterator_put_chaining_return)
 {
   GumQuickSpecialIterator * self;
@@ -1324,6 +1492,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_special_iterator_get_user_data_reg)
     return JS_EXCEPTION;
 
   return gum_quick_stalker_iterator_get_user_data_reg (&self->iterator, ctx);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_special_iterator_release_user_data_reg)
+{
+  GumQuickSpecialIterator * self;
+
+  if (!gum_quick_special_iterator_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  return gum_quick_stalker_iterator_release_user_data_reg (&self->iterator,
+      ctx);
 }
 
 static void

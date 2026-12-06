@@ -21,6 +21,14 @@
 
 using namespace v8;
 
+struct GumV8FollowAnchor
+{
+  Global<Array> * arguments;
+  GPtrArray * cmodules;
+
+  GumV8Core * core;
+};
+
 struct GumV8CallbackTransformer
 {
   GObject parent;
@@ -85,6 +93,11 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_flush)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_garbage_collect)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_exclude)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_follow)
+static GumV8FollowAnchor * gum_v8_follow_anchor_new (GumV8Stalker * module,
+    const GumV8Args * args, gconstpointer transform, gconstpointer on_event);
+static void gum_v8_follow_anchor_free (GumV8FollowAnchor * self);
+static void gum_v8_follow_anchor_hold_cmodule (GumV8FollowAnchor * self,
+    GumV8CModule * cmodule, gconstpointer code);
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_unfollow)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_invalidate)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_add_call_probe)
@@ -116,8 +129,10 @@ GUMJS_DECLARE_GETTER (gumjs_stalker_default_iterator_get_memory_access)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_default_iterator_next)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_default_iterator_keep)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_default_iterator_put_callout)
+GUMJS_DECLARE_FUNCTION (gumjs_stalker_default_iterator_put_chaining_jump)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_default_iterator_put_chaining_return)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_default_iterator_get_user_data_reg)
+GUMJS_DECLARE_FUNCTION (gumjs_stalker_default_iterator_release_user_data_reg)
 
 static GumV8StalkerSpecialIterator *
     gum_v8_stalker_special_iterator_new_persistent (GumV8Stalker * parent);
@@ -134,8 +149,10 @@ GUMJS_DECLARE_GETTER (gumjs_stalker_special_iterator_get_memory_access)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_next)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_keep)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_put_callout)
+GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_put_chaining_jump)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_put_chaining_return)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_get_user_data_reg)
+GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_release_user_data_reg)
 
 static void gum_v8_callout_free (GumV8Callout * callout);
 static void gum_v8_callout_on_invoke (GumCpuContext * cpu_context,
@@ -214,8 +231,11 @@ static const GumV8Function gumjs_stalker_default_iterator_functions[] =
   { "next", gumjs_stalker_default_iterator_next },
   { "keep", gumjs_stalker_default_iterator_keep },
   { "putCallout", gumjs_stalker_default_iterator_put_callout },
+  { "putChainingJump", gumjs_stalker_default_iterator_put_chaining_jump },
   { "putChainingReturn", gumjs_stalker_default_iterator_put_chaining_return },
   { "getUserDataReg", gumjs_stalker_default_iterator_get_user_data_reg },
+  { "releaseUserDataReg",
+    gumjs_stalker_default_iterator_release_user_data_reg },
 
   { NULL, NULL }
 };
@@ -232,8 +252,11 @@ static const GumV8Function gumjs_stalker_special_iterator_functions[] =
   { "next", gumjs_stalker_special_iterator_next },
   { "keep", gumjs_stalker_special_iterator_keep },
   { "putCallout", gumjs_stalker_special_iterator_put_callout },
+  { "putChainingJump", gumjs_stalker_special_iterator_put_chaining_jump },
   { "putChainingReturn", gumjs_stalker_special_iterator_put_chaining_return },
   { "getUserDataReg", gumjs_stalker_special_iterator_get_user_data_reg },
+  { "releaseUserDataReg",
+    gumjs_stalker_special_iterator_release_user_data_reg },
 
   { NULL, NULL }
 };
@@ -242,6 +265,7 @@ void
 _gum_v8_stalker_init (GumV8Stalker * self,
                       GumV8CodeWriter * writer,
                       GumV8Instruction * instruction,
+                      GumV8CModule * cmodule,
                       GumV8Core * core,
                       Local<ObjectTemplate> scope)
 {
@@ -249,6 +273,7 @@ _gum_v8_stalker_init (GumV8Stalker * self,
 
   self->writer = writer;
   self->instruction = instruction;
+  self->cmodule = cmodule;
   self->core = core;
 
   self->stalker = NULL;
@@ -561,11 +586,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   so.queue_drain_interval = module->queue_drain_interval;
 
   gpointer user_data;
+  GArray * exclusions;
 
-  if (!_gum_v8_args_parse (args, "ZF*?uF?F?pp", &thread_id,
+  if (!_gum_v8_args_parse (args, "ZF*?uF?F?ppR", &thread_id,
       &transformer_callback_js, &transformer_callback_c,
       &so.event_mask, &so.on_receive, &so.on_call_summary,
-      &so.on_event, &user_data))
+      &so.on_event, &user_data, &exclusions))
     return;
 
   so.user_data = user_data;
@@ -588,6 +614,28 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
         transformer_callback_c, user_data, NULL);
   }
 
+  if (exclusions->len != 0)
+  {
+    auto excluding_transformer = gum_stalker_transformer_make_excluding (
+        transformer, (const GumMemoryRange *) exclusions->data,
+        exclusions->len);
+    g_clear_object (&transformer);
+    transformer = excluding_transformer;
+  }
+  g_array_free (exclusions, TRUE);
+
+  if (transformer_callback_c != NULL || so.on_event != NULL)
+  {
+    if (transformer == NULL)
+      transformer = gum_stalker_transformer_make_default ();
+
+    g_object_set_data_full (G_OBJECT (transformer), "anchor",
+        gum_v8_follow_anchor_new (module, args,
+            GUM_FUNCPTR_TO_POINTER (transformer_callback_c),
+            GUM_FUNCPTR_TO_POINTER (so.on_event)),
+        (GDestroyNotify) gum_v8_follow_anchor_free);
+  }
+
   auto sink = gum_v8_event_sink_new (&so);
   if (thread_id == gum_process_get_current_thread_id ())
   {
@@ -606,6 +654,57 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     g_object_unref (sink);
     g_clear_object (&transformer);
   }
+}
+
+static GumV8FollowAnchor *
+gum_v8_follow_anchor_new (GumV8Stalker * module,
+                          const GumV8Args * args,
+                          gconstpointer transform,
+                          gconstpointer on_event)
+{
+  auto core = module->core;
+  auto isolate = core->isolate;
+  auto context = isolate->GetCurrentContext ();
+  auto info = args->info;
+
+  auto anchor = g_slice_new (GumV8FollowAnchor);
+
+  auto arguments = Array::New (isolate, info->Length ());
+  for (int i = 0; i != info->Length (); i++)
+    arguments->Set (context, i, (*info)[i]).Check ();
+  anchor->arguments = new Global<Array> (isolate, arguments);
+
+  anchor->cmodules = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) _gum_v8_cmodule_entry_unref);
+  gum_v8_follow_anchor_hold_cmodule (anchor, module->cmodule, transform);
+  gum_v8_follow_anchor_hold_cmodule (anchor, module->cmodule, on_event);
+
+  anchor->core = core;
+
+  return anchor;
+}
+
+static void
+gum_v8_follow_anchor_free (GumV8FollowAnchor * self)
+{
+  {
+    ScriptScope scope (self->core->script);
+
+    g_ptr_array_unref (self->cmodules);
+    delete self->arguments;
+  }
+
+  g_slice_free (GumV8FollowAnchor, self);
+}
+
+static void
+gum_v8_follow_anchor_hold_cmodule (GumV8FollowAnchor * self,
+                                   GumV8CModule * cmodule,
+                                   gconstpointer code)
+{
+  auto entry = _gum_v8_cmodule_find_entry (cmodule, code);
+  if (entry != NULL)
+    g_ptr_array_add (self->cmodules, _gum_v8_cmodule_entry_ref (entry));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_stalker_unfollow)
@@ -1076,6 +1175,21 @@ gum_v8_stalker_iterator_put_callout (GumV8StalkerIterator * self,
 }
 
 static void
+gum_v8_stalker_iterator_put_chaining_jump (GumV8StalkerIterator * self,
+                                           const GumV8Args * args,
+                                           Isolate * isolate)
+{
+  if (!gum_v8_stalker_iterator_check_valid (self, isolate))
+    return;
+
+  gpointer target;
+  if (!_gum_v8_args_parse (args, "p", &target))
+    return;
+
+  gum_stalker_iterator_put_chaining_jump (self->handle, target);
+}
+
+static void
 gum_v8_stalker_iterator_put_chaining_return (GumV8StalkerIterator * self,
                                              Isolate * isolate)
 {
@@ -1100,6 +1214,16 @@ gum_v8_stalker_iterator_get_user_data_reg (
 
   info.GetReturnValue ().Set (_gum_v8_string_new_ascii (isolate,
       cs_reg_name (gum_stalker_iterator_get_capstone (self->handle), reg)));
+}
+
+static void
+gum_v8_stalker_iterator_release_user_data_reg (GumV8StalkerIterator * self,
+                                               Isolate * isolate)
+{
+  if (!gum_v8_stalker_iterator_check_valid (self, isolate))
+    return;
+
+  gum_stalker_iterator_release_user_data_reg (self->handle);
 }
 
 static GumV8StalkerDefaultIterator *
@@ -1192,6 +1316,14 @@ GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (gumjs_stalker_default_iterator_put_callout,
 }
 
 GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (
+    gumjs_stalker_default_iterator_put_chaining_jump,
+    GumV8StalkerDefaultIterator)
+{
+  gum_v8_stalker_iterator_put_chaining_jump (&self->iterator, args,
+      isolate);
+}
+
+GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (
     gumjs_stalker_default_iterator_put_chaining_return,
     GumV8StalkerDefaultIterator)
 {
@@ -1203,6 +1335,13 @@ GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (
     GumV8StalkerDefaultIterator)
 {
   gum_v8_stalker_iterator_get_user_data_reg (&self->iterator, info, isolate);
+}
+
+GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (
+    gumjs_stalker_default_iterator_release_user_data_reg,
+    GumV8StalkerDefaultIterator)
+{
+  gum_v8_stalker_iterator_release_user_data_reg (&self->iterator, isolate);
 }
 
 static GumV8StalkerSpecialIterator *
@@ -1295,6 +1434,14 @@ GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (gumjs_stalker_special_iterator_put_callout,
 }
 
 GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (
+    gumjs_stalker_special_iterator_put_chaining_jump,
+    GumV8StalkerSpecialIterator)
+{
+  gum_v8_stalker_iterator_put_chaining_jump (&self->iterator, args,
+      isolate);
+}
+
+GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (
     gumjs_stalker_special_iterator_put_chaining_return,
     GumV8StalkerSpecialIterator)
 {
@@ -1306,6 +1453,13 @@ GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (
     GumV8StalkerSpecialIterator)
 {
   gum_v8_stalker_iterator_get_user_data_reg (&self->iterator, info, isolate);
+}
+
+GUMJS_DEFINE_DIRECT_SUBCLASS_METHOD (
+    gumjs_stalker_special_iterator_release_user_data_reg,
+    GumV8StalkerSpecialIterator)
+{
+  gum_v8_stalker_iterator_release_user_data_reg (&self->iterator, isolate);
 }
 
 static void

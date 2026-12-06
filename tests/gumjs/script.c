@@ -25,6 +25,7 @@ TESTLIST_BEGIN (script)
   TESTENTRY (message_can_be_received)
   TESTENTRY (message_can_be_received_with_data)
   TESTENTRY (recv_may_specify_desired_message_type)
+  TESTENTRY (recv_may_specify_prototype_property_as_type)
   TESTENTRY (recv_can_be_waited_for_from_an_application_thread)
   TESTENTRY (recv_can_be_waited_for_from_two_application_threads)
   TESTENTRY (recv_wait_in_an_application_thread_should_not_deadlock)
@@ -108,6 +109,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (invocations_provide_context_serializable_to_json)
     TESTENTRY (listener_can_be_detached)
     TESTENTRY (listener_can_be_detached_by_destruction_mid_call)
+    TESTENTRY (listener_callbacks_should_be_released_on_detach)
     TESTENTRY (all_listeners_can_be_detached)
     TESTENTRY (function_can_be_replaced)
     TESTENTRY (function_can_be_replaced_and_called_immediately)
@@ -372,6 +374,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (native_callback_is_a_native_pointer)
     TESTENTRY (native_callback_memory_should_be_eagerly_reclaimed)
     TESTENTRY (native_callback_should_be_kept_alive_during_calls)
+    TESTENTRY (native_callback_can_be_collected_in_cycle)
     TESTENTRY (native_callback_can_return_struct)
     TESTENTRY (native_callback_can_return_large_nested_struct)
     TESTENTRY (native_callback_can_receive_struct)
@@ -402,15 +405,21 @@ TESTLIST_BEGIN (script)
     TESTENTRY (cmodule_should_report_parsing_errors)
     TESTENTRY (cmodule_should_report_linking_errors)
     TESTENTRY (cmodule_should_provide_lifecycle_hooks)
+    TESTENTRY (cmodule_symbols_should_outlive_finalize)
+    TESTENTRY (cmodule_symbols_should_outlive_finalize_in_cycle)
+    TESTENTRY (cmodule_symbols_should_outlive_finalize_through_handle)
     TESTENTRY (cmodule_can_be_used_with_interceptor_attach)
     TESTENTRY (cmodule_can_be_used_with_interceptor_replace)
     TESTENTRY (cmodule_can_be_used_with_stalker_events)
     TESTENTRY (cmodule_can_be_used_with_stalker_transform)
     TESTENTRY (cmodule_can_be_used_with_stalker_callout)
+    TESTENTRY (cmodule_stalker_callout_can_call_native_callback)
     TESTENTRY (cmodule_can_be_used_with_stalker_call_probe)
+    TESTENTRY (cmodule_should_outlive_stalker_code_that_uses_it)
     TESTENTRY (cmodule_can_be_used_with_module_map)
     TESTENTRY (cmodule_should_provide_some_builtin_string_functions)
     TESTENTRY (cmodule_should_provide_memory_access_apis)
+    TESTENTRY (cmodule_should_provide_fault_safe_memory_reads)
     TESTENTRY (cmodule_should_support_memory_builtins)
     TESTENTRY (cmodule_should_support_arithmetic_builtins)
     TESTENTRY (cmodule_should_support_floating_point)
@@ -501,6 +510,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (execution_can_be_traced)
     TESTENTRY (execution_can_be_traced_with_custom_transformer)
     TESTENTRY (get_user_data_reg_returns_register_name)
+    TESTENTRY (chaining_jump_can_be_put_by_transformer)
     TESTENTRY (execution_can_be_traced_with_faulty_transformer)
     TESTENTRY (execution_can_be_traced_during_immediate_native_function_call)
     TESTENTRY (execution_can_be_traced_during_scheduled_native_function_call)
@@ -508,9 +518,11 @@ TESTLIST_BEGIN (script)
     TESTENTRY (events_can_be_flushed_from_hook_during_drain)
     TESTENTRY (basic_block_can_be_invalidated_for_current_thread)
     TESTENTRY (basic_block_can_be_invalidated_for_specific_thread)
+    TESTENTRY (transform_should_be_released_after_unfollow)
 #endif
 #if defined (HAVE_I386) || defined (HAVE_ARM64)
     TESTENTRY (call_can_be_probed)
+    TESTENTRY (follow_can_exclude_ranges_of_its_own)
 #endif
     TESTENTRY (stalker_events_can_be_parsed)
   TESTGROUP_END ()
@@ -722,12 +734,15 @@ static void on_read_ready (GObject * source_object, GAsyncResult * res,
 
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 static gpointer run_target_for_user_data_reg_name (gpointer data);
+static gpointer run_stalked_through_redirected_function (gpointer data);
 static gpointer run_stalked_through_hooked_function (gpointer data);
 static gpointer run_stalked_through_block_invalidated_in_callout (
     gpointer data);
 static gpointer run_stalked_through_block_invalidated_by_request (
     gpointer data);
+static gpointer run_stalked_until_finish_confirmation (gpointer data);
 static gpointer run_stalked_through_target_function (gpointer data);
+static gpointer run_stalked_through_nested_functions (gpointer data);
 #endif
 
 static gpointer sleeping_dummy (gpointer data);
@@ -2471,6 +2486,22 @@ TESTCASE (native_callback_should_be_kept_alive_during_calls)
 
   cb ();
   EXPECT_SEND_MESSAGE_WITH ("\"returning\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"dead\"");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (native_callback_can_be_collected_in_cycle)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "function createCallback() {"
+      "  const cb = new NativeCallback(() => cb, 'void', []);"
+      "  Script.bindWeak(cb, onDead);"
+      "}"
+      "function onDead() {"
+      "  send('dead');"
+      "}"
+      "createCallback();"
+      "gc();");
   EXPECT_SEND_MESSAGE_WITH ("\"dead\"");
   EXPECT_NO_MESSAGES ();
 }
@@ -5467,6 +5498,90 @@ run_target_for_user_data_reg_name (gpointer data)
   return NULL;
 }
 
+TESTCASE (chaining_jump_can_be_put_by_transformer)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+  gsize target_address;
+
+  target_function_original = NULL;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_redirected_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  target_address = GPOINTER_TO_SIZE (
+      gum_strip_code_pointer (target_function_int));
+#ifdef HAVE_ARM
+  target_address &= ~((gsize) 1);
+#endif
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const targetThreadId = %" G_GSIZE_FORMAT ";"
+      "const target = ptr('0x%" G_GSIZE_MODIFIER "x');"
+      "const replacement = " GUM_PTR_CONST ";"
+      "Stalker.follow(targetThreadId, {"
+      "  transform(iterator) {"
+      "    let instruction;"
+      "    while ((instruction = iterator.next()) !== null) {"
+      "      if (instruction.address.equals(target)) {"
+      "        iterator.putChainingJump(replacement);"
+      "        continue;"
+      "      }"
+      "      iterator.getUserDataReg();"
+      "      iterator.releaseUserDataReg();"
+      "      iterator.keep();"
+      "    }"
+      "  }"
+      "});"
+      "recv('stop', message => {"
+      "  Stalker.unfollow(targetThreadId);"
+      "  Stalker.flush();"
+      "  send('stopped');"
+      "});"
+      "send('ready');",
+      thread_id,
+      target_address,
+      target_function_int_replacement);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  EXPECT_NO_MESSAGES ();
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_assert_cmpint (GPOINTER_TO_INT (g_thread_join (thread)), ==, 1337);
+
+  sdc_finalize (&channel);
+}
+
+static gpointer
+run_stalked_through_redirected_function (gpointer data)
+{
+  StalkerDummyChannel * channel = data;
+  int result;
+
+  sdc_put_thread_id (channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (channel);
+
+  result = target_function_int (42);
+
+  sdc_put_run_confirmation (channel);
+
+  sdc_await_finish_confirmation (channel);
+
+  return GINT_TO_POINTER (result);
+}
+
 TESTCASE (execution_can_be_traced_with_custom_transformer)
 {
   GumThreadId test_thread_id;
@@ -6001,6 +6116,76 @@ run_stalked_through_block_invalidated_by_request (gpointer data)
   return NULL;
 }
 
+TESTCASE (transform_should_be_released_after_unfollow)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_until_finish_confirmation, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "function onReleased() {"
+      "  send('released');"
+      "}"
+      "function makeTransform() {"
+      "  const state = { blocks: 0 };"
+      "  Script.bindWeak(state, onReleased);"
+      "  return iterator => {"
+      "    state.blocks++;"
+      "    while (iterator.next() !== null)"
+      "      iterator.keep();"
+      "  };"
+      "}"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", { transform: makeTransform() });"
+      "recv('unfollow', message => {"
+      "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
+      "  send('unfollowed');"
+      "});"
+      "recv('collect', message => {"
+      "  Stalker.garbageCollect();"
+      "  gc();"
+      "});",
+      thread_id,
+      thread_id);
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"unfollow\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"unfollowed\"");
+
+  sdc_put_finish_confirmation (&channel);
+  g_thread_join (thread);
+
+  POST_MESSAGE ("{\"type\":\"collect\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"released\"");
+
+  sdc_finalize (&channel);
+}
+
+static gpointer
+run_stalked_until_finish_confirmation (gpointer data)
+{
+  StalkerDummyChannel * channel = data;
+
+  sdc_put_thread_id (channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (channel);
+
+  target_function_int (42);
+
+  sdc_put_run_confirmation (channel);
+
+  sdc_await_finish_confirmation (channel);
+
+  return NULL;
+}
+
 TESTCASE (call_can_be_probed)
 {
   StalkerDummyChannel channel;
@@ -6053,6 +6238,79 @@ run_stalked_through_target_function (gpointer data)
   sdc_await_follow_confirmation (channel);
 
   target_function_int (1337);
+
+  return NULL;
+}
+
+TESTCASE (follow_can_exclude_ranges_of_its_own)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_nested_functions, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const targetThreadId = %" G_GSIZE_FORMAT ";"
+      "const funcA = " GUM_PTR_CONST ".strip();"
+      "const funcB = " GUM_PTR_CONST ".strip();"
+      "const resumePoint = " GUM_PTR_CONST ".strip();"
+      "const blocks = new Set();"
+      "Stalker.follow(targetThreadId, {"
+      "  transform(iterator) {"
+      "    let instruction = iterator.next();"
+      "    blocks.add(instruction.address.toString());"
+      "    do {"
+      "      iterator.keep();"
+      "    } while ((instruction = iterator.next()) !== null);"
+      "  },"
+      "  exclude: [{ base: funcA, size: 1 }]"
+      "});"
+      "recv('stop', message => {"
+      "  Stalker.unfollow(targetThreadId);"
+      "  Stalker.flush();"
+      "  send([funcA, funcB, resumePoint].map(f => blocks.has(f.toString())));"
+      "});"
+      "send('ready');",
+      thread_id,
+      target_function_nested_a,
+      target_function_nested_b,
+      sdc_put_run_confirmation);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  EXPECT_NO_MESSAGES ();
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("[false,false,true]");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&channel);
+}
+
+static gpointer
+run_stalked_through_nested_functions (gpointer data)
+{
+  StalkerDummyChannel * channel = data;
+
+  sdc_put_thread_id (channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (channel);
+
+  target_function_nested_a (42);
+
+  sdc_put_run_confirmation (channel);
+
+  sdc_await_finish_confirmation (channel);
 
   return NULL;
 }
@@ -7538,6 +7796,27 @@ TESTCASE (recv_may_specify_desired_message_type)
   EXPECT_SEND_MESSAGE_WITH ("\"pong\"");
 }
 
+TESTCASE (recv_may_specify_prototype_property_as_type)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "recv('constructor', message => {"
+      "  send('a');"
+      "});"
+      "recv('__proto__', message => {"
+      "  send('b');"
+      "});"
+      "recv('hasOwnProperty', message => {"
+      "  send('c');"
+      "});");
+  EXPECT_NO_MESSAGES ();
+  POST_MESSAGE ("{\"type\":\"hasOwnProperty\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"c\"");
+  POST_MESSAGE ("{\"type\":\"__proto__\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"b\"");
+  POST_MESSAGE ("{\"type\":\"constructor\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"a\"");
+}
+
 TESTCASE (recv_can_be_waited_for_from_an_application_thread)
 {
   GThread * worker_thread;
@@ -8901,6 +9180,37 @@ invoke_target_function_trigger (gpointer data)
   target_function_trigger (trigger);
 
   return NULL;
+}
+
+TESTCASE (listener_callbacks_should_be_released_on_detach)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "function onReleased() {"
+      "  send('released');"
+      "}"
+      "function makeCallbacks() {"
+      "  const state = { calls: 0 };"
+      "  Script.bindWeak(state, onReleased);"
+      "  return {"
+      "    onEnter(args) {"
+      "      state.calls++;"
+      "    }"
+      "  };"
+      "}"
+      "let listener = Interceptor.attach(" GUM_PTR_CONST ","
+      "    makeCallbacks());"
+      "recv('detach', message => {"
+      "  listener.detach();"
+      "  listener = null;"
+      "  setTimeout(gc, 0);"
+      "});",
+      target_function_int);
+  EXPECT_NO_MESSAGES ();
+
+  target_function_int (42);
+
+  POST_MESSAGE ("{\"type\":\"detach\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"released\"");
 }
 
 TESTCASE (all_listeners_can_be_detached)
@@ -10599,6 +10909,114 @@ TESTCASE (cmodule_should_provide_lifecycle_hooks)
   EXPECT_NO_MESSAGES ();
 }
 
+TESTCASE (cmodule_symbols_should_outlive_finalize)
+{
+  gint finalized = 0;
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "let m = new CModule('"
+      ""
+      "extern int state;\\n"
+      "extern int finalized;\\n"
+      "\\n"
+      "void\\n"
+      "init (void)\\n"
+      "{\\n"
+      "  state = 1;\\n"
+      "}\\n"
+      "\\n"
+      "void\\n"
+      "finalize (void)\\n"
+      "{\\n"
+      "  finalized += state;\\n"
+      "}\\n"
+      "', {"
+      "  state: Memory.alloc(Process.pageSize),"
+      "  finalized: " GUM_PTR_CONST
+      "});"
+      "m = null;"
+      "gc();",
+      &finalized);
+  EXPECT_NO_MESSAGES ();
+  g_assert_cmpint (finalized, ==, 1);
+}
+
+TESTCASE (cmodule_symbols_should_outlive_finalize_in_cycle)
+{
+  gint finalized = 0;
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "function createOwner() {"
+      "  const owner = {};"
+      "  owner.state = Memory.alloc(Process.pageSize);"
+      "  owner.module = new CModule('"
+      ""
+      "extern int state;\\n"
+      "extern int finalized;\\n"
+      "\\n"
+      "void\\n"
+      "init (void)\\n"
+      "{\\n"
+      "  state = 1;\\n"
+      "}\\n"
+      "\\n"
+      "void\\n"
+      "finalize (void)\\n"
+      "{\\n"
+      "  finalized += state;\\n"
+      "}\\n"
+      "', {"
+      "    state: owner.state,"
+      "    finalized: " GUM_PTR_CONST ","
+      "    onEnd: new NativeCallback(() => owner, 'void', [])"
+      "  });"
+      "}"
+      "for (let i = 0; i !== 3; i++)"
+      "  createOwner();"
+      "gc();",
+      &finalized);
+  EXPECT_NO_MESSAGES ();
+  g_assert_cmpint (finalized, ==, 3);
+}
+
+TESTCASE (cmodule_symbols_should_outlive_finalize_through_handle)
+{
+  gint finalized = 0;
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "function createOwner() {"
+      "  const owner = {};"
+      "  owner.state = { handle: Memory.alloc(Process.pageSize) };"
+      "  owner.module = new CModule('"
+      ""
+      "extern int state;\\n"
+      "extern int finalized;\\n"
+      "\\n"
+      "void\\n"
+      "init (void)\\n"
+      "{\\n"
+      "  state = 1;\\n"
+      "}\\n"
+      "\\n"
+      "void\\n"
+      "finalize (void)\\n"
+      "{\\n"
+      "  finalized += state;\\n"
+      "}\\n"
+      "', {"
+      "    state: owner.state,"
+      "    finalized: " GUM_PTR_CONST ","
+      "    onEnd: new NativeCallback(() => owner, 'void', [])"
+      "  });"
+      "}"
+      "for (let i = 0; i !== 3; i++)"
+      "  createOwner();"
+      "gc();",
+      &finalized);
+  EXPECT_NO_MESSAGES ();
+  g_assert_cmpint (finalized, ==, 3);
+}
+
 TESTCASE (cmodule_can_be_used_with_interceptor_attach)
 {
   int seen_argval = -1;
@@ -10932,7 +11350,9 @@ TESTCASE (cmodule_can_be_used_with_stalker_transform)
 
 TESTCASE (cmodule_can_be_used_with_stalker_callout)
 {
-  GumThreadId test_thread_id;
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
   guint num_callouts = 0;
   gsize seen_user_data = 0;
 
@@ -10942,7 +11362,11 @@ TESTCASE (cmodule_can_be_used_with_stalker_callout)
     return;
   }
 
-  test_thread_id = gum_process_get_current_thread_id ();
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_target_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
 
   COMPILE_AND_LOAD_SCRIPT (
       "const m = new CModule('"
@@ -10986,15 +11410,79 @@ TESTCASE (cmodule_can_be_used_with_stalker_callout)
       "});",
       &num_callouts,
       &seen_user_data,
-      test_thread_id,
-      test_thread_id);
-  g_usleep (1);
+      thread_id,
+      thread_id);
   EXPECT_NO_MESSAGES ();
+  sdc_put_follow_confirmation (&channel);
+  g_thread_join (thread);
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_NO_MESSAGES ();
   g_assert_true (num_callouts > 0);
   g_assert_cmphex (seen_user_data, ==, 7);
+
+  sdc_finalize (&channel);
+}
+
+TESTCASE (cmodule_stalker_callout_can_call_native_callback)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_target_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "let numCalls = 0;"
+      "const onCallout = new NativeCallback(() => {"
+      "  numCalls++;"
+      "}, 'void', []);"
+      "const m = new CModule('"
+      "#include <gum/gumstalker.h>\\n"
+      "\\n"
+      "extern void on_callout (void);\\n"
+      "\\n"
+      "void\\n"
+      "invoke_callback (GumCpuContext * cpu_context,\\n"
+      "                 gpointer user_data)\\n"
+      "{\\n"
+      "  on_callout ();\\n"
+      "}\\n"
+      "', { on_callout: onCallout });"
+      "let instructionsSeen = 0;"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform(iterator) {"
+      "    let instruction;"
+
+      "    while ((instruction = iterator.next()) !== null) {"
+      "      if (instructionsSeen === 0) {"
+      "        iterator.putCallout(m.invoke_callback);"
+      "      }"
+
+      "      iterator.keep();"
+
+      "      instructionsSeen++;"
+      "    }"
+      "  }"
+      "});"
+      "recv('stop', message => {"
+      "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
+      "  send(numCalls > 0);"
+      "});",
+      thread_id,
+      thread_id);
+  EXPECT_NO_MESSAGES ();
+  sdc_put_follow_confirmation (&channel);
+  g_thread_join (thread);
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("true");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_finalize (&channel);
 }
 
 TESTCASE (cmodule_can_be_used_with_stalker_call_probe)
@@ -11041,6 +11529,103 @@ TESTCASE (cmodule_can_be_used_with_stalker_call_probe)
   EXPECT_SEND_MESSAGE_WITH ("12");
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (cmodule_should_outlive_stalker_code_that_uses_it)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+  gboolean finalized = FALSE;
+
+  if (!g_test_slow ())
+  {
+    g_print ("<skipping, run in slow mode> ");
+    return;
+  }
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_until_finish_confirmation, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "let m = new CModule('"
+      "#include <gum/gumstalker.h>\\n"
+      "\\n"
+      "extern gboolean finalized;\\n"
+      "\\n"
+      "static void on_instruction (GumCpuContext * cpu_context,\\n"
+      "    gpointer user_data);\\n"
+      "\\n"
+      "void\\n"
+      "transform (GumStalkerIterator * iterator,\\n"
+      "           GumStalkerOutput * output,\\n"
+      "           gpointer user_data)\\n"
+      "{\\n"
+      "  while (gum_stalker_iterator_next (iterator, NULL))\\n"
+      "  {\\n"
+      "    gum_stalker_iterator_put_callout (iterator, on_instruction,\\n"
+      "        user_data, NULL);\\n"
+      "    gum_stalker_iterator_keep (iterator);\\n"
+      "  }\\n"
+      "}\\n"
+      "\\n"
+      "static void\\n"
+      "on_instruction (GumCpuContext * cpu_context,\\n"
+      "                gpointer user_data)\\n"
+      "{\\n"
+      "  guint * count = user_data;\\n"
+      "\\n"
+      "  (*count)++;\\n"
+      "}\\n"
+      "\\n"
+      "void\\n"
+      "finalize (void)\\n"
+      "{\\n"
+      "  finalized = TRUE;\\n"
+      "}\\n"
+      "', { finalized: " GUM_PTR_CONST " });"
+      "let count = Memory.alloc(Process.pageSize);"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform: m.transform,"
+      "  data: count"
+      "});"
+      "recv('unfollow', message => {"
+      "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
+      "  m = null;"
+      "  count = null;"
+      "  gc();"
+      "  send('dropped');"
+      "});"
+      "recv('collect', message => {"
+      "  Stalker.garbageCollect();"
+      "  gc();"
+      "  send('collected');"
+      "});"
+      "send('ready');",
+      &finalized,
+      thread_id,
+      thread_id);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"unfollow\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"dropped\"");
+
+  g_assert_false (finalized);
+
+  sdc_put_finish_confirmation (&channel);
+  g_thread_join (thread);
+
+  POST_MESSAGE ("{\"type\":\"collect\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"collected\"");
+  g_assert_true (finalized);
+
+  sdc_finalize (&channel);
 }
 
 TESTCASE (cmodule_can_be_used_with_module_map)
@@ -11232,6 +11817,31 @@ TESTCASE (cmodule_should_provide_memory_access_apis)
   g_assert_cmphex (match[2], ==, 0x44);
   g_assert_cmphex (match[3], ==, 0x42);
   g_free (match);
+}
+
+TESTCASE (cmodule_should_provide_fault_safe_memory_reads)
+{
+  gsize (* read_into) (gconstpointer address, guint8 * buffer);
+  const guint8 source[4] = { 0x13, 0x37, 0xca, 0xfe };
+  guint8 buffer[4] = { 0, };
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const m = new CModule(`"
+      "#include <gum/gummemory.h>\\n"
+      "\\n"
+      "gsize\\n"
+      "read_into (gconstpointer address,\\n"
+      "           guint8 * buffer)\\n"
+      "{\\n"
+      "  return gum_memory_read_into (address, 4, buffer);\\n"
+      "}\\n"
+      "`);"
+      "send(m.read_into);");
+
+  read_into = EXPECT_SEND_MESSAGE_WITH_POINTER ();
+  g_assert_cmpuint (read_into (source, buffer), ==, 4);
+  g_assert_cmpmem (buffer, sizeof (buffer), source, sizeof (source));
+  g_assert_cmpuint (read_into (GSIZE_TO_POINTER (0x42), buffer), ==, 0);
 }
 
 TESTCASE (cmodule_should_support_memory_builtins)
