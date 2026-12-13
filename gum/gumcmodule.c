@@ -42,7 +42,10 @@
 # include <windows.h>
 #endif
 
-#ifdef HAVE_TINYCC
+#if defined (HAVE_CFABRIC)
+static GumCModule * gum_cfabric_cmodule_new (const gchar * source,
+    const GumCModuleOptions * options, GError ** error);
+#elif defined (HAVE_TINYCC)
 static GumCModule * gum_tcc_cmodule_new (const gchar * source,
     const GumCModuleOptions * options, GError ** error);
 #endif
@@ -145,7 +148,7 @@ gum_cmodule_new (const gchar * source,
 
   if (toolchain == GUM_CMODULE_TOOLCHAIN_ANY)
   {
-#ifdef HAVE_TINYCC
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
     toolchain = GUM_CMODULE_TOOLCHAIN_INTERNAL;
 #else
     toolchain = GUM_CMODULE_TOOLCHAIN_EXTERNAL;
@@ -158,7 +161,9 @@ gum_cmodule_new (const gchar * source,
   switch (toolchain)
   {
     case GUM_CMODULE_TOOLCHAIN_INTERNAL:
-#ifdef HAVE_TINYCC
+#if defined (HAVE_CFABRIC)
+      return gum_cfabric_cmodule_new (source, options, error);
+#elif defined (HAVE_TINYCC)
       return gum_tcc_cmodule_new (source, options, error);
 #else
       g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
@@ -349,8 +354,518 @@ gum_cmodule_drop_metadata (GumCModule * self)
   GUM_CMODULE_GET_CLASS (self)->drop_metadata (self);
 }
 
+#ifdef HAVE_CFABRIC
+
+#include <cf_image.h>
+
+#define GUM_TYPE_CFABRIC_CMODULE (gum_cfabric_cmodule_get_type ())
+G_DECLARE_FINAL_TYPE (GumCfabricCModule, gum_cfabric_cmodule, GUM,
+    CFABRIC_CMODULE, GumCModule)
+
+typedef struct _GumCfabricApplyContext GumCfabricApplyContext;
+typedef struct _GumEnumerateImageSymbolsContext
+    GumEnumerateImageSymbolsContext;
+
+struct _GumCfabricCModule
+{
+  GumCModule parent;
+
+  GArray * defines;
+  CfImage * image;
+  GHashTable * symbols;
+#ifdef HAVE_WINDOWS
+  PRUNTIME_FUNCTION function_table;
+#endif
+};
+
+struct _GumCfabricApplyContext
+{
+  GumCfabricCModule * module;
+  gpointer executable_base;
+  char * error_message;
+};
+
+struct _GumEnumerateImageSymbolsContext
+{
+  GumFoundCSymbolFunc func;
+  gpointer user_data;
+};
+
+static void gum_clear_define (CfImageDefine * define);
+#if defined (HAVE_LINUX) && defined (HAVE_ARM64)
+static void gum_add_cfabric_abi_symbols (GHashTable * symbols);
+static long double gum_negtf2 (long double x);
+#endif
+static void gum_cfabric_cmodule_add_define (GumCModule * cm,
+    const gchar * name, const gchar * value);
+static void gum_cfabric_cmodule_add_symbol (GumCModule * cm,
+    const gchar * name, gconstpointer value);
+static gboolean gum_cfabric_cmodule_load (GumCModule * cm,
+    GumMemoryRange * range, GError ** error);
+static gboolean gum_cfabric_cmodule_relocate (GumCfabricCModule * self,
+    gpointer base, const CfImageSegment * text, GError ** error);
+static void gum_cfabric_cmodule_relocate_views (gpointer writable_base,
+    gpointer user_data);
+static gboolean gum_protect_data_segments (gpointer base,
+    const CfImageSegment * segments);
+#ifdef HAVE_WINDOWS
+static void gum_cfabric_cmodule_add_function_table (GumCfabricCModule * self,
+    gpointer base);
+#endif
+static void gum_cfabric_cmodule_unload (GumCModule * cm,
+    const GumMemoryRange * range);
+static void gum_cfabric_cmodule_enumerate_symbols (GumCModule * cm,
+    GumFoundCSymbolFunc func, gpointer user_data);
+static void gum_emit_image_symbol (const char * name, CfImageSymbolKind kind,
+    void * address, void * user_data);
+static gpointer gum_cfabric_cmodule_find_symbol_by_name (GumCModule * cm,
+    const gchar * name);
+static void gum_cfabric_cmodule_drop_metadata (GumCModule * cm);
+static const char * gum_cfabric_cmodule_load_header (const char * path,
+    size_t * length, void * user_data);
+static void * gum_cfabric_cmodule_resolve_symbol (const char * name,
+    void * user_data);
+
+static GumPageProtection gum_page_protection_from_image (
+    unsigned protection);
+
+G_DEFINE_TYPE (GumCfabricCModule, gum_cfabric_cmodule, GUM_TYPE_CMODULE)
+
+static GMutex gum_cfabric_compile_lock;
+
+static void
+gum_cfabric_cmodule_class_init (GumCfabricCModuleClass * klass)
+{
+  GumCModuleClass * cmodule_class = GUM_CMODULE_CLASS (klass);
+
+  cmodule_class->add_define = gum_cfabric_cmodule_add_define;
+  cmodule_class->add_symbol = gum_cfabric_cmodule_add_symbol;
+  cmodule_class->load = gum_cfabric_cmodule_load;
+  cmodule_class->unload = gum_cfabric_cmodule_unload;
+  cmodule_class->enumerate_symbols = gum_cfabric_cmodule_enumerate_symbols;
+  cmodule_class->find_symbol_by_name =
+      gum_cfabric_cmodule_find_symbol_by_name;
+  cmodule_class->drop_metadata = gum_cfabric_cmodule_drop_metadata;
+}
+
+static void
+gum_cfabric_cmodule_init (GumCfabricCModule * self)
+{
+  self->defines = g_array_new (FALSE, FALSE, sizeof (CfImageDefine));
+  g_array_set_clear_func (self->defines, (GDestroyNotify) gum_clear_define);
+
+  self->symbols = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+}
+
+static GumCModule *
+gum_cfabric_cmodule_new (const gchar * source,
+                         const GumCModuleOptions * options,
+                         GError ** error)
+{
+  static const char * const include_dirs[] = { "", "capstone" };
+  GumCModule * result;
+  GumCfabricCModule * cmodule;
+  CfImageOptions image_options = { 0, };
+  char * error_message = NULL;
+
+  result = g_object_new (GUM_TYPE_CFABRIC_CMODULE, NULL);
+  cmodule = GUM_CFABRIC_CMODULE (result);
+
+  gum_cmodule_add_standard_defines (result);
+
+  image_options.defines = (const CfImageDefine *) cmodule->defines->data;
+  image_options.define_count = cmodule->defines->len;
+  image_options.include_dirs = include_dirs;
+  image_options.include_dir_count = G_N_ELEMENTS (include_dirs);
+  image_options.load_header = gum_cfabric_cmodule_load_header;
+  image_options.page_size = gum_query_page_size ();
+  image_options.source_name = "module.c";
+
+  g_mutex_lock (&gum_cfabric_compile_lock);
+  cmodule->image = cf_image_compile (source, &image_options, &error_message);
+  g_mutex_unlock (&gum_cfabric_compile_lock);
+
+  g_clear_pointer (&cmodule->defines, g_array_unref);
+
+  if (cmodule->image == NULL)
+    goto propagate_error;
+
+#if defined (HAVE_LINUX) && defined (HAVE_ARM64)
+  gum_add_cfabric_abi_symbols (cmodule->symbols);
+#endif
+
+  return result;
+
+propagate_error:
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+        "Compilation failed: %s", error_message);
+    cf_image_free_error (error_message);
+
+    g_object_unref (result);
+
+    return NULL;
+  }
+}
+
+static void
+gum_clear_define (CfImageDefine * define)
+{
+  g_free ((gchar *) define->name);
+  g_free ((gchar *) define->value);
+}
+
+#if defined (HAVE_LINUX) && defined (HAVE_ARM64)
+
+#define GUM_DECLARE_ABI_HELPER(name) \
+    extern void name (void);
+#define GUM_REGISTER_ABI_HELPER(name) \
+    g_hash_table_insert (symbols, g_strdup (G_STRINGIFY (name)), \
+        GUM_FUNCPTR_TO_POINTER (name))
+
+GUM_DECLARE_ABI_HELPER (__addtf3)
+GUM_DECLARE_ABI_HELPER (__subtf3)
+GUM_DECLARE_ABI_HELPER (__multf3)
+GUM_DECLARE_ABI_HELPER (__divtf3)
+GUM_DECLARE_ABI_HELPER (__eqtf2)
+GUM_DECLARE_ABI_HELPER (__netf2)
+GUM_DECLARE_ABI_HELPER (__letf2)
+GUM_DECLARE_ABI_HELPER (__getf2)
+GUM_DECLARE_ABI_HELPER (__extendsftf2)
+GUM_DECLARE_ABI_HELPER (__extenddftf2)
+GUM_DECLARE_ABI_HELPER (__trunctfsf2)
+GUM_DECLARE_ABI_HELPER (__trunctfdf2)
+GUM_DECLARE_ABI_HELPER (__floatditf)
+GUM_DECLARE_ABI_HELPER (__floatunditf)
+GUM_DECLARE_ABI_HELPER (__fixtfdi)
+GUM_DECLARE_ABI_HELPER (__fixunstfdi)
+
+static void
+gum_add_cfabric_abi_symbols (GHashTable * symbols)
+{
+  GUM_REGISTER_ABI_HELPER (__addtf3);
+  GUM_REGISTER_ABI_HELPER (__subtf3);
+  GUM_REGISTER_ABI_HELPER (__multf3);
+  GUM_REGISTER_ABI_HELPER (__divtf3);
+  g_hash_table_insert (symbols, g_strdup ("__negtf2"),
+      GUM_FUNCPTR_TO_POINTER (gum_negtf2));
+  GUM_REGISTER_ABI_HELPER (__eqtf2);
+  GUM_REGISTER_ABI_HELPER (__netf2);
+  GUM_REGISTER_ABI_HELPER (__letf2);
+  GUM_REGISTER_ABI_HELPER (__getf2);
+  GUM_REGISTER_ABI_HELPER (__extendsftf2);
+  GUM_REGISTER_ABI_HELPER (__extenddftf2);
+  GUM_REGISTER_ABI_HELPER (__trunctfsf2);
+  GUM_REGISTER_ABI_HELPER (__trunctfdf2);
+  GUM_REGISTER_ABI_HELPER (__floatditf);
+  GUM_REGISTER_ABI_HELPER (__floatunditf);
+  GUM_REGISTER_ABI_HELPER (__fixtfdi);
+  GUM_REGISTER_ABI_HELPER (__fixunstfdi);
+}
+
+static long double
+gum_negtf2 (long double x)
+{
+  return -x;
+}
+
+#endif
+
+static void
+gum_cfabric_cmodule_add_define (GumCModule * cm,
+                                const gchar * name,
+                                const gchar * value)
+{
+  GumCfabricCModule * self = GUM_CFABRIC_CMODULE (cm);
+  CfImageDefine define;
+
+  define.name = g_strdup (name);
+  define.value = g_strdup (value);
+  g_array_append_val (self->defines, define);
+}
+
+static void
+gum_cfabric_cmodule_add_symbol (GumCModule * cm,
+                                const gchar * name,
+                                gconstpointer value)
+{
+  GumCfabricCModule * self = GUM_CFABRIC_CMODULE (cm);
+
+  g_hash_table_insert (self->symbols, g_strdup (name), (gpointer) value);
+}
+
+static gboolean
+gum_cfabric_cmodule_load (GumCModule * cm,
+                          GumMemoryRange * range,
+                          GError ** error)
+{
+  GumCfabricCModule * self = GUM_CFABRIC_CMODULE (cm);
+  gsize size;
+  gpointer base;
+  CfImageSegment segments[CF_IMAGE_SEGMENT_COUNT];
+
+  size = cf_image_get_size (self->image);
+
+  base = gum_memory_allocate (NULL, size,
+      cf_image_get_alignment (self->image),
+      gum_memory_can_remap_writable () ? GUM_PAGE_RX : GUM_PAGE_RW);
+
+  cf_image_get_segments (self->image, segments);
+
+  if (!gum_cfabric_cmodule_relocate (self, base,
+      &segments[CF_IMAGE_SEGMENT_TEXT], error))
+  {
+    goto failure;
+  }
+
+  if (!gum_protect_data_segments (base, segments))
+    goto protection_failed;
+
+#ifdef HAVE_WINDOWS
+  gum_cfabric_cmodule_add_function_table (self, base);
+#endif
+
+  range->base_address = GUM_ADDRESS (base);
+  range->size = size;
+
+  return TRUE;
+
+protection_failed:
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_PERMISSION_DENIED,
+        "Linking failed: unable to apply page protections");
+    goto failure;
+  }
+failure:
+  {
+    gum_memory_free (base, size);
+
+    return FALSE;
+  }
+}
+
+static gboolean
+gum_cfabric_cmodule_relocate (GumCfabricCModule * self,
+                              gpointer base,
+                              const CfImageSegment * text,
+                              GError ** error)
+{
+  GumCfabricApplyContext ctx;
+
+  ctx.module = self;
+  ctx.executable_base = base;
+  ctx.error_message = NULL;
+
+  if (gum_memory_can_remap_writable ())
+  {
+    if (!gum_memory_patch_code (base, cf_image_get_size (self->image),
+        gum_cfabric_cmodule_relocate_views, &ctx))
+    {
+      goto patch_failed;
+    }
+  }
+  else
+  {
+    gum_cfabric_cmodule_relocate_views (base, &ctx);
+
+    if (ctx.error_message == NULL && text->size != 0)
+      gum_memory_mark_code (base, text->size);
+  }
+
+  if (ctx.error_message != NULL)
+    goto relocation_failed;
+
+  return TRUE;
+
+patch_failed:
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_PERMISSION_DENIED,
+        "Linking failed: unable to write code");
+    cf_image_free_error (ctx.error_message);
+
+    return FALSE;
+  }
+relocation_failed:
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+        "Linking failed: %s", ctx.error_message);
+    cf_image_free_error (ctx.error_message);
+
+    return FALSE;
+  }
+}
+
+static void
+gum_cfabric_cmodule_relocate_views (gpointer writable_base,
+                                    gpointer user_data)
+{
+  GumCfabricApplyContext * ctx = user_data;
+
+  cf_image_relocate (ctx->module->image, writable_base,
+      GPOINTER_TO_SIZE (ctx->executable_base),
+      gum_cfabric_cmodule_resolve_symbol, ctx->module, &ctx->error_message);
+}
+
+static gboolean
+gum_protect_data_segments (gpointer base,
+                           const CfImageSegment * segments)
+{
+  guint i;
+
+  for (i = CF_IMAGE_SEGMENT_RODATA; i != CF_IMAGE_SEGMENT_COUNT; i++)
+  {
+    const CfImageSegment * segment = &segments[i];
+
+    if (segment->size == 0)
+      continue;
+
+    if (!gum_try_mprotect ((guint8 *) base + segment->offset, segment->size,
+        gum_page_protection_from_image (segment->protection)))
+    {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+#ifdef HAVE_WINDOWS
+
+static void
+gum_cfabric_cmodule_add_function_table (GumCfabricCModule * self,
+                                        gpointer base)
+{
+  size_t count, offset;
+
+  count = cf_image_get_function_table (self->image, &offset);
+  if (count == 0)
+    return;
+
+  self->function_table = (PRUNTIME_FUNCTION) ((guint8 *) base + offset);
+  RtlAddFunctionTable (self->function_table, count, GPOINTER_TO_SIZE (base));
+}
+
+#endif
+
+static void
+gum_cfabric_cmodule_unload (GumCModule * cm,
+                            const GumMemoryRange * range)
+{
+#ifdef HAVE_WINDOWS
+  GumCfabricCModule * self = GUM_CFABRIC_CMODULE (cm);
+
+  if (self->function_table != NULL)
+  {
+    RtlDeleteFunctionTable (self->function_table);
+    self->function_table = NULL;
+  }
+#endif
+
+  gum_memory_free (GSIZE_TO_POINTER (range->base_address), range->size);
+}
+
+static void
+gum_cfabric_cmodule_enumerate_symbols (GumCModule * cm,
+                                       GumFoundCSymbolFunc func,
+                                       gpointer user_data)
+{
+  GumCfabricCModule * self = GUM_CFABRIC_CMODULE (cm);
+  GumEnumerateImageSymbolsContext ctx;
+
+  ctx.func = func;
+  ctx.user_data = user_data;
+
+  cf_image_enumerate_symbols (self->image, gum_emit_image_symbol, &ctx);
+}
+
+static void
+gum_emit_image_symbol (const char * name,
+                       CfImageSymbolKind kind,
+                       void * address,
+                       void * user_data)
+{
+  GumEnumerateImageSymbolsContext * ctx = user_data;
+  GumCSymbolDetails d;
+
+  d.name = name;
+  d.address = address;
+
+  ctx->func (&d, ctx->user_data);
+}
+
+static gpointer
+gum_cfabric_cmodule_find_symbol_by_name (GumCModule * cm,
+                                         const gchar * name)
+{
+  GumCfabricCModule * self = GUM_CFABRIC_CMODULE (cm);
+
+  return cf_image_find_symbol (self->image, name);
+}
+
+static void
+gum_cfabric_cmodule_drop_metadata (GumCModule * cm)
+{
+  GumCfabricCModule * self = GUM_CFABRIC_CMODULE (cm);
+
+  g_clear_pointer (&self->symbols, g_hash_table_unref);
+  g_clear_pointer (&self->image, cf_image_free);
+}
+
+static const char *
+gum_cfabric_cmodule_load_header (const char * path,
+                                 size_t * length,
+                                 void * user_data)
+{
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (gum_cmodule_headers); i++)
+  {
+    const GumCHeaderDetails * h = &gum_cmodule_headers[i];
+
+    if (strcmp (h->name, path) == 0)
+    {
+      *length = h->size;
+      return h->data;
+    }
+  }
+
+  return NULL;
+}
+
+static void *
+gum_cfabric_cmodule_resolve_symbol (const char * name,
+                                    void * user_data)
+{
+  GumCfabricCModule * self = user_data;
+  gpointer address;
+
+  address = g_hash_table_lookup (self->symbols, name);
+  if (address == NULL)
+    address = g_hash_table_lookup (gum_cmodule_get_symbols (), name);
+
+  return address;
+}
+
+static GumPageProtection
+gum_page_protection_from_image (unsigned protection)
+{
+  GumPageProtection result = GUM_PAGE_NO_ACCESS;
+
+  if ((protection & CF_IMAGE_PROT_READ) != 0)
+    result |= GUM_PAGE_READ;
+  if ((protection & CF_IMAGE_PROT_WRITE) != 0)
+    result |= GUM_PAGE_WRITE;
+  if ((protection & CF_IMAGE_PROT_EXEC) != 0)
+    result |= GUM_PAGE_EXECUTE;
+
+  return result;
+}
+
+#endif /* HAVE_CFABRIC */
+
 #ifdef HAVE_TINYCC
 
+#include <float.h>
 #include <libtcc.h>
 
 #define GUM_TYPE_TCC_CMODULE (gum_tcc_cmodule_get_type ())
@@ -366,6 +881,9 @@ struct _GumTccCModule
 
   TCCState * state;
   gsize size;
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+  PRUNTIME_FUNCTION function_table;
+#endif
 };
 
 struct _GumTccApplyContext
@@ -392,6 +910,10 @@ static gboolean gum_tcc_cmodule_map (GumTccCModule * self,
 static gboolean gum_tcc_cmodule_relocate (GumTccCModule * self, gpointer base);
 static void gum_tcc_cmodule_relocate_views (gpointer writable_base,
     gpointer user_data);
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+static void gum_tcc_cmodule_add_function_table (GumTccCModule * self,
+    gpointer base);
+#endif
 static void gum_tcc_cmodule_unload (GumCModule * cm,
     const GumMemoryRange * range);
 static void gum_tcc_cmodule_enumerate_symbols (GumCModule * cm,
@@ -408,6 +930,58 @@ static void * gum_tcc_cmodule_resolve_symbol (void * opaque, const char * name);
 
 static void gum_add_abi_symbols (TCCState * state);
 static const gchar * gum_undecorate_name (const gchar * name);
+
+#if defined (HAVE_WINDOWS) && defined (HAVE_I386)
+static const gchar gum_tcc_stack_probe_source[] =
+# if GLIB_SIZEOF_VOID_P == 4
+    "__asm__ (\n"
+    "  \".globl __chkstk\\n\"\n"
+    "  \"__chkstk:\\n\"\n"
+    "  \"  push %ecx\\n\"\n"
+    "  \"  push %edx\\n\"\n"
+    "  \"  mov 8(%esp), %edx\\n\"\n"
+    "  \"  mov %ebp, 8(%esp)\\n\"\n"
+    "  \"  lea 8(%esp), %ebp\\n\"\n"
+    "  \"  mov %ebp, %ecx\\n\"\n"
+    "  \"1:\\n\"\n"
+    "  \"  cmp $4096, %eax\\n\"\n"
+    "  \"  jb 2f\\n\"\n"
+    "  \"  sub $4096, %ecx\\n\"\n"
+    "  \"  test %ecx, (%ecx)\\n\"\n"
+    "  \"  sub $4096, %eax\\n\"\n"
+    "  \"  jmp 1b\\n\"\n"
+    "  \"2:\\n\"\n"
+    "  \"  sub %eax, %ecx\\n\"\n"
+    "  \"  test %ecx, (%ecx)\\n\"\n"
+    "  \"  mov %edx, -12(%ebp)\\n\"\n"
+    "  \"  mov -8(%ebp), %edx\\n\"\n"
+    "  \"  mov %ecx, %esp\\n\"\n"
+    "  \"  mov -4(%ebp), %ecx\\n\"\n"
+    "  \"  jmp *-12(%ebp)\\n\"\n"
+    ");\n";
+# else
+    "__asm__ (\n"
+    "  \".globl __chkstk\\n\"\n"
+    "  \"__chkstk:\\n\"\n"
+    "  \"  mov (%rsp), %r11\\n\"\n"
+    "  \"  mov %rbp, (%rsp)\\n\"\n"
+    "  \"  mov %rsp, %rbp\\n\"\n"
+    "  \"  mov %rsp, %r10\\n\"\n"
+    "  \"1:\\n\"\n"
+    "  \"  cmp $4096, %rax\\n\"\n"
+    "  \"  jb 2f\\n\"\n"
+    "  \"  sub $4096, %r10\\n\"\n"
+    "  \"  test %r10, (%r10)\\n\"\n"
+    "  \"  sub $4096, %rax\\n\"\n"
+    "  \"  jmp 1b\\n\"\n"
+    "  \"2:\\n\"\n"
+    "  \"  sub %rax, %r10\\n\"\n"
+    "  \"  test %r10, (%r10)\\n\"\n"
+    "  \"  mov %r10, %rsp\\n\"\n"
+    "  \"  jmp *%r11\\n\"\n"
+    ");\n";
+# endif
+#endif
 
 G_DEFINE_TYPE (GumTccCModule, gum_tcc_cmodule, GUM_TYPE_CMODULE)
 
@@ -459,6 +1033,12 @@ gum_tcc_cmodule_new (const gchar * source,
       "-isystem /frida/capstone "
       "-nostdinc "
       "-nostdlib"
+#ifdef HAVE_WINDOWS
+      " -mms-bitfields"
+#endif
+#if defined (HAVE_QNX) && defined (HAVE_ARM)
+      " -fsigned-char"
+#endif
   );
 
   gum_cmodule_add_standard_defines (result);
@@ -471,6 +1051,9 @@ gum_tcc_cmodule_new (const gchar * source,
   combined_source = g_strconcat ("#line 1 \"module.c\"\n", source, NULL);
 
   tcc_compile_string (state, combined_source);
+#if defined (HAVE_WINDOWS) && defined (HAVE_I386)
+  tcc_compile_string (state, gum_tcc_stack_probe_source);
+#endif
 
   g_free (combined_source);
 
@@ -565,6 +1148,10 @@ gum_tcc_cmodule_map (GumTccCModule * self,
   if (!gum_tcc_cmodule_relocate (self, base))
     goto relocation_failed;
 
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+  gum_tcc_cmodule_add_function_table (self, base);
+#endif
+
   range->base_address = GUM_ADDRESS (base);
   range->size = size;
 
@@ -584,6 +1171,8 @@ gum_tcc_cmodule_relocate (GumTccCModule * self,
   if (gum_memory_can_remap_writable ())
   {
     GumTccApplyContext ctx;
+    gpointer data;
+    size_t data_size;
 
     ctx.module = self;
     ctx.executable_base = base;
@@ -591,15 +1180,26 @@ gum_tcc_cmodule_relocate (GumTccCModule * self,
 
     gum_memory_patch_code (base, self->size, gum_tcc_cmodule_relocate_views,
         &ctx);
+    if (!ctx.success)
+      return FALSE;
 
-    return ctx.success;
+    data = tcc_get_mem_range (self->state, TCC_MEM_RW, &data_size);
+    if (data_size != 0)
+      gum_mprotect (data, data_size, GUM_PAGE_RW);
+
+    return TRUE;
   }
   else
   {
+    gpointer code;
+    size_t code_size;
+
     if (tcc_relocate_ex (self->state, base, 0) == -1)
       return FALSE;
 
-    gum_memory_mark_code (base, self->size);
+    code = tcc_get_mem_range (self->state, TCC_MEM_RX, &code_size);
+    if (code_size != 0)
+      gum_memory_mark_code (code, code_size);
 
     return TRUE;
   }
@@ -617,10 +1217,39 @@ gum_tcc_cmodule_relocate_views (gpointer writable_base,
       tcc_relocate_ex (ctx->module->state, writable_base, diff_to_exec) != -1;
 }
 
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+
+static void
+gum_tcc_cmodule_add_function_table (GumTccCModule * self,
+                                    gpointer base)
+{
+  PRUNTIME_FUNCTION table;
+  size_t count;
+
+  table = tcc_get_function_table (self->state, &count);
+  if (count == 0)
+    return;
+
+  self->function_table = table;
+  RtlAddFunctionTable (table, count, GPOINTER_TO_SIZE (base));
+}
+
+#endif
+
 static void
 gum_tcc_cmodule_unload (GumCModule * cm,
                         const GumMemoryRange * range)
 {
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+  GumTccCModule * self = GUM_TCC_CMODULE (cm);
+
+  if (self->function_table != NULL)
+  {
+    RtlDeleteFunctionTable (self->function_table);
+    self->function_table = NULL;
+  }
+#endif
+
   gum_memory_free (GSIZE_TO_POINTER (range->base_address), range->size);
 }
 
@@ -723,14 +1352,52 @@ gum_tcc_cmodule_resolve_symbol (void * opaque,
 
 static long long gum_divdi3 (long long a, long long b);
 static long long gum_moddi3 (long long a, long long b);
-static long gum_fixdfdi (double value);
+static unsigned long long gum_udivdi3 (unsigned long long a,
+    unsigned long long b);
+static unsigned long long gum_umoddi3 (unsigned long long a,
+    unsigned long long b);
+static long long gum_ashrdi3 (long long a, int b);
+static unsigned long long gum_lshrdi3 (unsigned long long a, int b);
+static long long gum_ashldi3 (long long a, int b);
+static float gum_floatundisf (unsigned long long value);
+static double gum_floatundidf (unsigned long long value);
+static long long gum_fixsfdi (float value);
+static long long gum_fixdfdi (double value);
+static unsigned long long gum_fixunssfdi (float value);
+static unsigned long long gum_fixunsdfdi (double value);
+#if LDBL_MANT_DIG == 64
+static long double gum_floatundixf (unsigned long long value);
+static long long gum_fixxfdi (long double value);
+static unsigned long long gum_fixunsxfdi (long double value);
+#endif
 
 static void
 gum_add_abi_symbols (TCCState * state)
 {
   tcc_add_symbol (state, "__divdi3", GUM_FUNCPTR_TO_POINTER (gum_divdi3));
   tcc_add_symbol (state, "__moddi3", GUM_FUNCPTR_TO_POINTER (gum_moddi3));
+  tcc_add_symbol (state, "__udivdi3", GUM_FUNCPTR_TO_POINTER (gum_udivdi3));
+  tcc_add_symbol (state, "__umoddi3", GUM_FUNCPTR_TO_POINTER (gum_umoddi3));
+  tcc_add_symbol (state, "__ashrdi3", GUM_FUNCPTR_TO_POINTER (gum_ashrdi3));
+  tcc_add_symbol (state, "__lshrdi3", GUM_FUNCPTR_TO_POINTER (gum_lshrdi3));
+  tcc_add_symbol (state, "__ashldi3", GUM_FUNCPTR_TO_POINTER (gum_ashldi3));
+  tcc_add_symbol (state, "__floatundisf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundisf));
+  tcc_add_symbol (state, "__floatundidf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundidf));
+  tcc_add_symbol (state, "__fixsfdi", GUM_FUNCPTR_TO_POINTER (gum_fixsfdi));
   tcc_add_symbol (state, "__fixdfdi", GUM_FUNCPTR_TO_POINTER (gum_fixdfdi));
+  tcc_add_symbol (state, "__fixunssfdi",
+      GUM_FUNCPTR_TO_POINTER (gum_fixunssfdi));
+  tcc_add_symbol (state, "__fixunsdfdi",
+      GUM_FUNCPTR_TO_POINTER (gum_fixunsdfdi));
+#if LDBL_MANT_DIG == 64
+  tcc_add_symbol (state, "__floatundixf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundixf));
+  tcc_add_symbol (state, "__fixxfdi", GUM_FUNCPTR_TO_POINTER (gum_fixxfdi));
+  tcc_add_symbol (state, "__fixunsxfdi",
+      GUM_FUNCPTR_TO_POINTER (gum_fixunsxfdi));
+#endif
 }
 
 static long long
@@ -747,22 +1414,164 @@ gum_moddi3 (long long a,
   return a % b;
 }
 
-static long
+static unsigned long long
+gum_udivdi3 (unsigned long long a,
+             unsigned long long b)
+{
+  return a / b;
+}
+
+static unsigned long long
+gum_umoddi3 (unsigned long long a,
+             unsigned long long b)
+{
+  return a % b;
+}
+
+static long long
+gum_ashrdi3 (long long a,
+             int b)
+{
+  return a >> b;
+}
+
+static unsigned long long
+gum_lshrdi3 (unsigned long long a,
+             int b)
+{
+  return a >> b;
+}
+
+static long long
+gum_ashldi3 (long long a,
+             int b)
+{
+  return (long long) ((unsigned long long) a << b);
+}
+
+static float
+gum_floatundisf (unsigned long long value)
+{
+  return value;
+}
+
+static double
+gum_floatundidf (unsigned long long value)
+{
+  return value;
+}
+
+static long long
+gum_fixsfdi (float value)
+{
+  return value;
+}
+
+static long long
 gum_fixdfdi (double value)
 {
   return value;
 }
 
+static unsigned long long
+gum_fixunssfdi (float value)
+{
+  return value;
+}
+
+static unsigned long long
+gum_fixunsdfdi (double value)
+{
+  return value;
+}
+
+#if LDBL_MANT_DIG == 64
+
+static long double
+gum_floatundixf (unsigned long long value)
+{
+  return value;
+}
+
+static long long
+gum_fixxfdi (long double value)
+{
+  return value;
+}
+
+static unsigned long long
+gum_fixunsxfdi (long double value)
+{
+  return value;
+}
+
+#endif
+
 #elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8 && \
     !defined (_MSC_VER) && !defined (__MINGW32__)
 
 extern void * __va_arg (void * ap, int arg_type, int size, int align);
+extern unsigned long long __fixunssfdi (float value);
+extern unsigned long long __fixunsdfdi (double value);
+#if LDBL_MANT_DIG == 64
+extern unsigned long long __fixunsxfdi (long double value);
+#endif
+
+static float gum_floatundisf (unsigned long long value);
+static double gum_floatundidf (unsigned long long value);
+#if LDBL_MANT_DIG == 64
+static long double gum_floatundixf (unsigned long long value);
+static long long gum_fixxfdi (long double value);
+#endif
 
 static void
 gum_add_abi_symbols (TCCState * state)
 {
   tcc_add_symbol (state, "__va_arg", __va_arg);
+  tcc_add_symbol (state, "__floatundisf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundisf));
+  tcc_add_symbol (state, "__floatundidf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundidf));
+  tcc_add_symbol (state, "__fixunssfdi",
+      GUM_FUNCPTR_TO_POINTER (__fixunssfdi));
+  tcc_add_symbol (state, "__fixunsdfdi",
+      GUM_FUNCPTR_TO_POINTER (__fixunsdfdi));
+#if LDBL_MANT_DIG == 64
+  tcc_add_symbol (state, "__floatundixf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundixf));
+  tcc_add_symbol (state, "__fixxfdi", GUM_FUNCPTR_TO_POINTER (gum_fixxfdi));
+  tcc_add_symbol (state, "__fixunsxfdi",
+      GUM_FUNCPTR_TO_POINTER (__fixunsxfdi));
+#endif
 }
+
+static float
+gum_floatundisf (unsigned long long value)
+{
+  return value;
+}
+
+static double
+gum_floatundidf (unsigned long long value)
+{
+  return value;
+}
+
+#if LDBL_MANT_DIG == 64
+
+static long double
+gum_floatundixf (unsigned long long value)
+{
+  return value;
+}
+
+static long long
+gum_fixxfdi (long double value)
+{
+  return value;
+}
+
+#endif
 
 #elif defined (HAVE_ARM)
 
@@ -1295,6 +2104,7 @@ gum_external_cmodule_build_with_msvc (GumExternalCModule * self,
   cl_argv = g_ptr_array_new_with_free_func (g_free);
   g_ptr_array_add (cl_argv, g_strdup ("cl"));
   g_ptr_array_add (cl_argv, g_strdup ("-nologo"));
+  g_ptr_array_add (cl_argv, g_strdup ("-utf-8"));
   g_ptr_array_add (cl_argv, g_strdup ("-LD"));
   g_ptr_array_add (cl_argv, g_strdup ("-O2"));
   g_ptr_array_add (cl_argv, g_strdup ("-I."));
@@ -1305,6 +2115,9 @@ gum_external_cmodule_build_with_msvc (GumExternalCModule * self,
   g_ptr_array_add (cl_argv, g_strdup ("-link"));
   g_ptr_array_add (cl_argv,
       g_strdup ("-out:" GUM_EXTERNAL_CMODULE_BINARY_NAME));
+  g_ptr_array_add (cl_argv, g_strdup ("libcmt.lib"));
+  g_ptr_array_add (cl_argv, g_strdup ("libvcruntime.lib"));
+  g_ptr_array_add (cl_argv, g_strdup ("libucrt.lib"));
   g_ptr_array_add (cl_argv, g_strdup ("runtime.lib"));
   g_ptr_array_add (cl_argv, NULL);
   if (!gum_external_cmodule_run_tool (self, cl_argv, error))
@@ -1433,6 +2246,7 @@ gum_external_cmodule_build (GumExternalCModule * self,
   g_ptr_array_add (argv, g_strdup ("-fPIC"));
   g_ptr_array_add (argv, g_strdup ("-nostdlib"));
   gum_external_cmodule_add_common_args (self, argv);
+  g_ptr_array_add (argv, g_strdup ("-lgcc"));
   g_ptr_array_add (argv, NULL);
 
   success = gum_external_cmodule_run_tool (self, argv, error);
