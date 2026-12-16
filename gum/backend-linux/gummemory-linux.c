@@ -467,6 +467,7 @@ _gum_memory_read_page_into (gconstpointer address,
     GumPageProtection prot;
 
     success = gum_memory_get_protection (address, len, &readable_size, &prot) &&
+        readable_size == len &&
         (prot & GUM_PAGE_READ) != 0;
     if (success)
       memcpy (buffer, address, len);
@@ -564,6 +565,12 @@ _gum_try_write_process_memory (pid_t pid,
 
 gboolean
 gum_memory_can_remap_writable (void)
+{
+  return FALSE;
+}
+
+gboolean
+gum_memory_can_alias_writable (void)
 {
   return FALSE;
 }

@@ -18,6 +18,11 @@
 G_BEGIN_DECLS
 
 typedef struct _GumX86Writer GumX86Writer;
+typedef guint GumX86Addressing;
+typedef GumAddress (* GumX86SlotFunc) (GumX86Writer * writer,
+    GumAddress value, gpointer user_data);
+typedef struct _GumX86Reference GumX86Reference;
+typedef guint GumX86ReferenceKind;
 typedef guint GumX86PtrTarget;
 
 struct _GumX86Writer
@@ -35,6 +40,33 @@ struct _GumX86Writer
 
   GumMetalHashTable * label_defs;
   GumMetalArray label_refs;
+
+  GumMetalArray * reference_log;
+  GumX86Addressing addressing;
+  GumX86SlotFunc slot_func;
+  gpointer slot_data;
+};
+
+enum _GumX86Addressing
+{
+  GUM_X86_ADDRESSING_RELATIVE,
+  GUM_X86_ADDRESSING_ABSOLUTE,
+  GUM_X86_ADDRESSING_SLOTTED,
+};
+
+struct _GumX86Reference
+{
+  GumX86ReferenceKind kind;
+  guint size;
+  GumAddress field;
+  GumAddress pc;
+  GumAddress target;
+};
+
+enum _GumX86ReferenceKind
+{
+  GUM_X86_REFERENCE_ADDRESS,
+  GUM_X86_REFERENCE_PC_RELATIVE,
 };
 
 enum _GumX86Reg
@@ -249,6 +281,8 @@ GUM_API gboolean gum_x86_writer_put_shr_reg_u8 (GumX86Writer * self,
     GumX86Reg reg, guint8 imm_value);
 GUM_API gboolean gum_x86_writer_put_xor_reg_reg (GumX86Writer * self,
     GumX86Reg dst_reg, GumX86Reg src_reg);
+GUM_API gboolean gum_x86_writer_put_bswap_reg (GumX86Writer * self,
+    GumX86Reg reg);
 
 GUM_API gboolean gum_x86_writer_put_mov_reg_reg (GumX86Writer * self,
     GumX86Reg dst_reg, GumX86Reg src_reg);
@@ -279,6 +313,10 @@ GUM_API gboolean gum_x86_writer_put_mov_reg_near_ptr (GumX86Writer * self,
 GUM_API gboolean gum_x86_writer_put_mov_near_ptr_reg (GumX86Writer * self,
     GumAddress dst_address, GumX86Reg src_reg);
 
+GUM_API gboolean gum_x86_writer_put_mov_reg_u32_ptr (GumX86Writer * self,
+    GumX86Reg dst_reg, guint32 address);
+GUM_API gboolean gum_x86_writer_put_mov_u32_ptr_reg (GumX86Writer * self,
+    guint32 address, GumX86Reg src_reg);
 GUM_API gboolean gum_x86_writer_put_mov_fs_u32_ptr_reg (GumX86Writer * self,
     guint32 fs_offset, GumX86Reg src_reg);
 GUM_API gboolean gum_x86_writer_put_mov_reg_fs_u32_ptr (GumX86Writer * self,

@@ -114,6 +114,7 @@ _gum_memory_read_page_into (gconstpointer address,
   GumPageProtection prot;
 
   if (!gum_memory_get_protection (address, len, &readable_size, &prot) ||
+      readable_size != len ||
       (prot & GUM_PAGE_READ) == 0)
     return FALSE;
 
@@ -140,6 +141,12 @@ gum_memory_write (gpointer address,
 
 gboolean
 gum_memory_can_remap_writable (void)
+{
+  return FALSE;
+}
+
+gboolean
+gum_memory_can_alias_writable (void)
 {
   return FALSE;
 }

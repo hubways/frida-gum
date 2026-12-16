@@ -61,6 +61,14 @@ typedef void (* GumStalkerTransformerCallback) (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 typedef void (* GumStalkerCallout) (GumCpuContext * cpu_context,
     gpointer user_data);
+typedef struct _GumStalkerCacheRegion GumStalkerCacheRegion;
+typedef struct _GumStalkerCachedBlock GumStalkerCachedBlock;
+typedef guint GumStalkerUserDataUse;
+typedef guint GumStalkerRestoreResult;
+typedef void (* GumStalkerRestoreBlocksFunc) (
+    const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
+    GumStalkerRestoreResult * results, gpointer user_data);
 
 typedef guint GumProbeId;
 typedef struct _GumCallDetails GumCallDetails;
@@ -80,6 +88,15 @@ struct _GumStalkerTransformerInterface
       GumThreadId thread_id);
   const GumMemoryRange * (* get_exclusions) (GumStalkerTransformer * self,
       GumThreadId thread_id, guint * n_exclusions);
+
+  const gchar * (* get_cache_key) (GumStalkerTransformer * self);
+  const GumStalkerCacheRegion * (* get_cache_regions) (
+      GumStalkerTransformer * self, guint * n_regions);
+  GumStalkerUserDataUse (* get_user_data_use) (GumStalkerTransformer * self);
+  void (* restore_blocks) (GumStalkerTransformer * self,
+      const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+      const GumStalkerCachedBlock * requested_block,
+      GumStalkerRestoreResult * results);
 };
 
 struct _GumStalkerObserverInterface
@@ -153,6 +170,35 @@ struct _GumStalkerOutput
   GumInstructionEncoding encoding;
 };
 
+struct _GumStalkerCacheRegion
+{
+  const gchar * name;
+  GumMemoryRange range;
+};
+
+struct _GumStalkerCachedBlock
+{
+  gconstpointer real_start;
+  gsize real_size;
+  gpointer code_start;
+  gsize code_size;
+  gconstpointer cache_data;
+  gsize cache_data_size;
+};
+
+enum _GumStalkerUserDataUse
+{
+  GUM_STALKER_USER_DATA_EMBEDDED,
+  GUM_STALKER_USER_DATA_INDIRECT,
+};
+
+enum _GumStalkerRestoreResult
+{
+  GUM_STALKER_RESTORE_ACCEPTED,
+  GUM_STALKER_RESTORE_REJECTED,
+  GUM_STALKER_RESTORE_DEFERRED,
+};
+
 struct _GumCallDetails
 {
   gpointer target_address;
@@ -171,6 +217,12 @@ GUM_API void gum_stalker_exclude (GumStalker * self,
 GUM_API gint gum_stalker_get_trust_threshold (GumStalker * self);
 GUM_API void gum_stalker_set_trust_threshold (GumStalker * self,
     gint trust_threshold);
+
+GUM_API const gchar * gum_stalker_get_cache_dir (GumStalker * self);
+GUM_API gboolean gum_stalker_set_cache_dir (GumStalker * self,
+    const gchar * path, GError ** error);
+GUM_API gboolean gum_stalker_check_cache_support (GumStalker * self,
+    GError ** error);
 
 GUM_API void gum_stalker_flush (GumStalker * self);
 GUM_API void gum_stalker_stop (GumStalker * self);
@@ -225,10 +277,17 @@ GUM_API GumStalkerTransformer * gum_stalker_transformer_make_from_callback (
 GUM_API GumStalkerTransformer * gum_stalker_transformer_make_excluding (
     GumStalkerTransformer * transformer, const GumMemoryRange * ranges,
     guint n_ranges);
+GUM_API GumStalkerTransformer * gum_stalker_transformer_make_cacheable (
+    GumStalkerTransformer * transformer, const gchar * cache_key,
+    const GumStalkerCacheRegion * regions, guint n_regions,
+    GumStalkerUserDataUse user_data_use, GumStalkerRestoreBlocksFunc restore,
+    gpointer data, GDestroyNotify data_destroy);
 
 GUM_API void gum_stalker_transformer_transform_block (
     GumStalkerTransformer * self, GumStalkerIterator * iterator,
     GumStalkerOutput * output);
+GUM_API const gchar * gum_stalker_transformer_get_cache_key (
+    GumStalkerTransformer * self);
 
 GUM_API gboolean gum_stalker_iterator_next (GumStalkerIterator * self,
     const cs_insn ** insn);
@@ -246,6 +305,9 @@ GUM_API GumCpuReg gum_stalker_iterator_get_user_data_reg (
     GumStalkerIterator * self);
 GUM_API void gum_stalker_iterator_release_user_data_reg (
     GumStalkerIterator * self);
+GUM_API void gum_stalker_iterator_set_cache_data (GumStalkerIterator * self,
+    gconstpointer data, gsize size);
+GUM_API void gum_stalker_iterator_mark_uncacheable (GumStalkerIterator * self);
 
 #define GUM_DECLARE_OBSERVER_INCREMENT(name) \
     GUM_API void gum_stalker_observer_increment_##name ( \

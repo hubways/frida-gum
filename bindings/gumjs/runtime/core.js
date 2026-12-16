@@ -399,6 +399,78 @@ if ('Stalker' in globalThis) {
     block: 8,
     compile: 16,
   };
+  const stalkerUserDataUse = {
+    embedded: 0,
+    indirect: 1,
+  };
+
+  function encodeCalloutData(value) {
+    const pointers = [];
+    const text = JSON.stringify(pack(value));
+    return [text, pointers];
+
+    function pack(value) {
+      switch (typeof value) {
+        case 'boolean':
+        case 'string':
+          return value;
+        case 'number':
+          if (Number.isFinite(value))
+            return value;
+          break;
+        case 'object':
+          if (value === null)
+            return value;
+          if (value instanceof NativePointer) {
+            pointers.push(value);
+            return ['p', pointers.length - 1];
+          }
+          if (Array.isArray(value))
+            return ['a', value.map(pack)];
+          if (isPlainObject(value))
+            return ['o', Object.entries(value).map(([k, v]) => [k, pack(v)])];
+          break;
+      }
+
+      throw new Error(`callout data cannot be cached: ${describe(value)} is not a JSON value or NativePointer; ` +
+          'call iterator.markUncacheable() first to pass it as is');
+    }
+  }
+
+  function decodeCalloutData(text, pointers) {
+    return unpack(JSON.parse(text));
+
+    function unpack(value) {
+      if (!Array.isArray(value))
+        return value;
+
+      const [kind, details] = value;
+      switch (kind) {
+        case 'p':
+          return pointers[details];
+        case 'a':
+          return details.map(unpack);
+        default:
+          return Object.fromEntries(details.map(([k, v]) => [k, unpack(v)]));
+      }
+    }
+  }
+
+  function isPlainObject(value) {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  }
+
+  function describe(value) {
+    switch (typeof value) {
+      case 'function':
+        return 'a function';
+      case 'object':
+        return value.constructor?.name ?? 'an object';
+      default:
+        return String(value);
+    }
+  }
 
   Object.defineProperties(Stalker, {
     exclude: {
@@ -434,10 +506,56 @@ if ('Stalker' in globalThis) {
           onEvent = NULL,
           data = NULL,
           exclude = [],
+          cache = null,
         } = options;
 
         if (events === null || typeof events !== 'object')
           throw new Error('events must be an object');
+
+        let cacheKey = null;
+        let cacheRegions = [];
+        let cacheUserDataUse = stalkerUserDataUse.embedded;
+        let cacheRestore = NULL;
+        let cacheCallouts = [];
+        if (cache !== null) {
+          const {
+            key,
+            regions = [],
+            userData = 'embedded',
+            restore = NULL,
+            callouts = {},
+          } = cache;
+
+          if (typeof key !== 'string')
+            throw new Error('cache key must be a string');
+
+          cacheUserDataUse = stalkerUserDataUse[userData];
+          if (cacheUserDataUse === undefined)
+            throw new Error(`unknown user data use: ${userData}`);
+
+          if (callouts === null || typeof callouts !== 'object')
+            throw new Error('cache callouts must be an object');
+          const calloutNames = Object.keys(callouts).sort();
+
+          if (typeof transform === 'function') {
+            cacheKey = JSON.stringify(
+                ['js', Script.runtime, key, calloutNames]);
+            cacheCallouts = calloutNames.map(name => {
+              const callout = callouts[name];
+              if (typeof callout !== 'function')
+                throw new Error(`cache callout ${name} must be a function`);
+              return callout;
+            });
+          } else {
+            if (calloutNames.length !== 0)
+              throw new Error('cache callouts require a JavaScript transform');
+
+            cacheKey = key;
+          }
+
+          cacheRegions = regions;
+          cacheRestore = restore;
+        }
 
         if (!data.isNull() && (onReceive !== null || onCallSummary !== null))
           throw new Error('onEvent precludes passing onReceive/onCallSummary');
@@ -454,7 +572,8 @@ if ('Stalker' in globalThis) {
           return enabled ? (result | value) : result;
         }, 0);
 
-        Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data, exclude);
+        Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data, exclude, cacheKey,
+            cacheRegions, cacheUserDataUse, cacheRestore, cacheCallouts, encodeCalloutData, decodeCalloutData);
       }
     },
     parse: {

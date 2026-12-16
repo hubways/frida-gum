@@ -15,7 +15,8 @@ def generate_and_write_bindings(output_dir: Path, source_dir: Path):
                                 'cur', 'offset', 'flush', 'get_cpu_register_for_nth_argument'] }),
         ("relocator", { 'ignore': ['new', 'ref', 'unref', 'init', 'clear', 'reset',
                                    'read_one', 'is_eob_instruction', 'eob', 'eoi', 'can_relocate',
-                                   'can_relocate_within'] }),
+                                   'can_relocate_within', 'set_scratch_regs',
+                                   'get_clobbered_regs'] }),
     ]
 
     flavor_combos = [
@@ -2601,6 +2602,8 @@ def generate_class_type_definitions(name, arch, flavor, api):
                 description = "Puts a raw instruction"
             elif method.name == "put_instruction_wide":
                 description = "Puts a raw Thumb-2 instruction"
+            elif method.name == "put_arm_instruction":
+                description = "Puts a raw ARM instruction, for code entered in ARM state"
             elif method.name == "put_u8":
                 description = "Puts a uint8"
             elif method.name == "put_s8":
@@ -2658,6 +2661,9 @@ def generate_class_type_definitions(name, arch, flavor, api):
             description = """Commits the first pending reference to the given label, returning
      * `true` on success. Returns `false` if the given label hasn't been
      * defined yet, or there are no more pending references to it"""
+        elif method.name == "commit_literals":
+            description = """Commits pending literals right here, behind a branch
+     * that skips over them. Does nothing if no literals are pending"""
         elif method.name == "sign":
             description = "Signs the given pointer value"
         elif method.name == "set_scratch_reg":
@@ -2894,6 +2900,8 @@ def generate_class_api_reference(name, arch, flavor, api):
                 description = "put a raw instruction as a JavaScript Number"
             elif method.name == "put_instruction_wide":
                 description = "put a raw Thumb-2 instruction from\n    two JavaScript Number values"
+            elif method.name == "put_arm_instruction":
+                description = "put a raw ARM instruction, for code entered\n    in ARM state, as a JavaScript Number"
             elif method.name == "put_u8":
                 description = "put a uint8"
             elif method.name == "put_s8":
@@ -2951,6 +2959,9 @@ def generate_class_api_reference(name, arch, flavor, api):
             description = """commit the first pending reference to the given label,
     returning `true` on success. Returns `false` if the given label hasn't been
     defined yet, or there are no more pending references to it."""
+        elif method.name == "commit_literals":
+            description = """commit pending literals right here, behind a
+    branch that skips over them. Does nothing if no literals are pending."""
         elif method.name == "sign":
             description = "sign the given pointer value"
         elif method.name == "set_scratch_reg":

@@ -7,13 +7,20 @@
 #include "gumstalker.h"
 
 #include "gumstalker-priv.h"
+#ifndef HAVE_MIPS
+# include "gumcodestore-priv.h"
+#endif
+
+#define GUM_RUN_RETRY_DEADLINE (G_USEC_PER_SEC / 10)
+#define GUM_RUN_RETRY_MIN_ATTEMPTS 100
+#define GUM_RUN_RETRY_SPIN_PERIOD (G_USEC_PER_SEC / 1000)
+#define GUM_RUN_RETRY_SLEEP_INTERVAL (G_USEC_PER_SEC / 1000)
 
 typedef struct _GumRunOnThreadCtx GumRunOnThreadCtx;
 typedef struct _GumRunOnThreadSyncCtx GumRunOnThreadSyncCtx;
 
 struct _GumRunOnThreadCtx
 {
-  GumStalker * stalker;
   GumStalkerRunOnThreadFunc func;
   gpointer data;
   GDestroyNotify data_destroy;
@@ -57,18 +64,43 @@ struct _GumExcludingStalkerTransformer
   GArray * exclusions;
 };
 
-static void gum_modify_to_run_on_thread (GumThreadId thread_id,
-    GumCpuContext * cpu_context, gpointer user_data);
+#define GUM_TYPE_CACHEABLE_STALKER_TRANSFORMER \
+    (gum_cacheable_stalker_transformer_get_type ())
+G_DECLARE_FINAL_TYPE (GumCacheableStalkerTransformer,
+                      gum_cacheable_stalker_transformer,
+                      GUM, CACHEABLE_STALKER_TRANSFORMER,
+                      GObject)
+
+struct _GumCacheableStalkerTransformer
+{
+  GObject parent;
+
+  GumStalkerTransformer * transformer;
+  gchar * cache_key;
+  GArray * regions;
+  GumStalkerUserDataUse user_data_use;
+  GumStalkerRestoreBlocksFunc restore;
+  gpointer restore_data;
+  GDestroyNotify restore_data_destroy;
+};
+
 static void gum_do_run_on_thread (const GumCpuContext * cpu_context,
     gpointer user_data);
 static void gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
     gpointer user_data);
+
+#ifndef HAVE_MIPS
+static gboolean gum_stalker_identify_own_cache_unit (GumStalker * self,
+    GError ** error);
+#endif
 
 static void gum_default_stalker_transformer_iface_init (gpointer g_iface,
     gpointer iface_data);
 static void gum_default_stalker_transformer_transform_block (
     GumStalkerTransformer * transformer, GumStalkerIterator * iterator,
     GumStalkerOutput * output);
+static const gchar * gum_default_stalker_transformer_get_cache_key (
+    GumStalkerTransformer * transformer);
 
 static void gum_callback_stalker_transformer_iface_init (gpointer g_iface,
     gpointer iface_data);
@@ -91,6 +123,45 @@ static gpointer gum_excluding_stalker_transformer_get_user_data (
 static const GumMemoryRange * gum_excluding_stalker_transformer_get_exclusions (
     GumStalkerTransformer * transformer, GumThreadId thread_id,
     guint * n_exclusions);
+static const gchar * gum_excluding_stalker_transformer_get_cache_key (
+    GumStalkerTransformer * transformer);
+static const GumStalkerCacheRegion *
+    gum_excluding_stalker_transformer_get_cache_regions (
+    GumStalkerTransformer * transformer, guint * n_regions);
+static GumStalkerUserDataUse
+    gum_excluding_stalker_transformer_get_user_data_use (
+    GumStalkerTransformer * transformer);
+static void gum_excluding_stalker_transformer_restore_blocks (
+    GumStalkerTransformer * transformer,
+    const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
+    GumStalkerRestoreResult * results);
+
+static void gum_cacheable_stalker_transformer_iface_init (gpointer g_iface,
+    gpointer iface_data);
+static void gum_cacheable_stalker_transformer_dispose (GObject * object);
+static void gum_cacheable_stalker_transformer_finalize (GObject * object);
+static void gum_cacheable_stalker_transformer_transform_block (
+    GumStalkerTransformer * transformer, GumStalkerIterator * iterator,
+    GumStalkerOutput * output);
+static gpointer gum_cacheable_stalker_transformer_get_user_data (
+    GumStalkerTransformer * transformer, GumThreadId thread_id);
+static const GumMemoryRange * gum_cacheable_stalker_transformer_get_exclusions (
+    GumStalkerTransformer * transformer, GumThreadId thread_id,
+    guint * n_exclusions);
+static const gchar * gum_cacheable_stalker_transformer_get_cache_key (
+    GumStalkerTransformer * transformer);
+static const GumStalkerCacheRegion *
+    gum_cacheable_stalker_transformer_get_cache_regions (
+    GumStalkerTransformer * transformer, guint * n_regions);
+static GumStalkerUserDataUse
+    gum_cacheable_stalker_transformer_get_user_data_use (
+    GumStalkerTransformer * transformer);
+static void gum_cacheable_stalker_transformer_restore_blocks (
+    GumStalkerTransformer * transformer,
+    const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
+    GumStalkerRestoreResult * results);
 
 static void gum_stalker_observer_default_init (
     GumStalkerObserverInterface * iface);
@@ -119,6 +190,13 @@ G_DEFINE_TYPE_EXTENDED (GumExcludingStalkerTransformer,
                         G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_TRANSFORMER,
                             gum_excluding_stalker_transformer_iface_init))
 
+G_DEFINE_TYPE_EXTENDED (GumCacheableStalkerTransformer,
+                        gum_cacheable_stalker_transformer,
+                        G_TYPE_OBJECT,
+                        0,
+                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_TRANSFORMER,
+                            gum_cacheable_stalker_transformer_iface_init))
+
 G_DEFINE_INTERFACE (GumStalkerObserver, gum_stalker_observer, G_TYPE_OBJECT)
 
 /**
@@ -138,10 +216,16 @@ G_DEFINE_INTERFACE (GumStalkerObserver, gum_stalker_observer, G_TYPE_OBJECT)
  *   the live register state. For hot paths, emitting instrumentation inline is
  *   much cheaper than a callout — see [method@Gum.StalkerIterator.put_callout].
  *
- * Compiled blocks are cached per thread; the trust threshold
- * ([method@Gum.Stalker.set_trust_threshold]) governs how aggressively that
- * cache is reused in the presence of self-modifying code. Ranges of memory can
- * be left to run uninstrumented with [method@Gum.Stalker.exclude], which is
+ * Compiled blocks are cached per thread. On Apple platforms, threads whose
+ * transformers have the same cache key (see
+ * [func@Gum.StalkerTransformer.make_cacheable]) and whose event masks and
+ * exclusions match share one cache, provided that they also have the same user
+ * data or their transformers declare %GUM_STALKER_USER_DATA_INDIRECT; so do
+ * threads using the default transformer. Such threads see each other's
+ * invalidations, and transformers run once per block for all of them. The trust
+ * threshold ([method@Gum.Stalker.set_trust_threshold]) governs how aggressively
+ * that cache is reused in the presence of self-modifying code. Ranges of memory
+ * can be left to run uninstrumented with [method@Gum.Stalker.exclude], which is
  * also much faster for code you have no interest in.
  *
  * Tracing begins with [method@Gum.Stalker.follow_me] for the calling thread, or
@@ -239,6 +323,57 @@ G_DEFINE_INTERFACE (GumStalkerObserver, gum_stalker_observer, G_TYPE_OBJECT)
  * block immediately, never re-checking it. -1 never trusts the cache, so the
  * snapshot is always compared — but even then a block is only recompiled when
  * the code has genuinely changed, not on every execution. The default is 1.
+ */
+
+/**
+ * gum_stalker_get_cache_dir:
+ * @self: a #GumStalker
+ *
+ * Gets the directory holding the code cache; see
+ * [method@Gum.Stalker.set_cache_dir].
+ *
+ * Returns: (nullable): the cache directory, or %NULL if there is none
+ */
+
+/**
+ * gum_stalker_set_cache_dir:
+ * @self: a #GumStalker
+ * @path: (nullable): directory to keep the code cache in, or %NULL to stop
+ *   using one
+ * @error: return location for a #GError
+ *
+ * Lets Stalker keep the code it compiles for each block in files below @path,
+ * so that a later run, or another process, can load a block instead of
+ * compiling it again. The cache grows as new blocks are compiled, and may be
+ * shared by any number of processes. A cached block is used only when the code
+ * it was compiled from is unchanged, so stale entries are harmless.
+ *
+ * Only threads followed with a transformer that has a cache key take part;
+ * see [func@Gum.StalkerTransformer.make_cacheable]. The default transformer
+ * has one. Blocks are only cached where they belong to a loaded image. The
+ * directory is created if missing, except on barebone, where @path is handed
+ * to the file operations the embedder provides. Takes effect for threads
+ * followed after the call.
+ *
+ * Fails, leaving the current setting in place, when the code cache cannot work
+ * in this process; see [method@Gum.Stalker.check_cache_support].
+ *
+ * Returns: %TRUE on success, %FALSE if @path cannot be used
+ */
+
+/**
+ * gum_stalker_check_cache_support:
+ * @self: a #GumStalker
+ * @error: return location for a #GError
+ *
+ * Checks whether the code cache can work in this process, before following
+ * anything. It cannot on platforms where Stalker does not support it, nor on
+ * barebone when the embedder provides no file operations, nor when Stalker
+ * cannot locate its per-thread state in a way that holds across processes, nor
+ * when the image containing Gum can be identified neither by a unique ID, such
+ * as a build ID, nor by the file it was mapped from.
+ *
+ * Returns: %TRUE if the code cache can work, %FALSE otherwise
  */
 
 /**
@@ -582,13 +717,12 @@ gum_stalker_run_on_thread (GumStalker * self,
     GumRunOnThreadCtx * rc;
 
     rc = g_slice_new (GumRunOnThreadCtx);
-    rc->stalker = self;
     rc->func = func;
     rc->data = data;
     rc->data_destroy = data_destroy;
 
-    accepted = gum_process_modify_thread (thread_id,
-        gum_modify_to_run_on_thread, rc, GUM_MODIFY_THREAD_FLAGS_NONE);
+    accepted = _gum_stalker_run_on_thread (self, thread_id,
+        gum_do_run_on_thread, rc);
     if (accepted)
       finished = FALSE;
     else
@@ -599,17 +733,6 @@ gum_stalker_run_on_thread (GumStalker * self,
     data_destroy (data);
 
   return accepted;
-}
-
-static void
-gum_modify_to_run_on_thread (GumThreadId thread_id,
-                             GumCpuContext * cpu_context,
-                             gpointer user_data)
-{
-  GumRunOnThreadCtx * rc = user_data;
-
-  _gum_stalker_modify_to_run_on_thread (rc->stalker, thread_id, cpu_context,
-      gum_do_run_on_thread, rc);
 }
 
 static void
@@ -694,6 +817,259 @@ gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
   g_mutex_unlock (&rc->mutex);
 }
 
+void
+_gum_stalker_back_off_run_retry (gint64 started)
+{
+  if (g_get_monotonic_time () - started < GUM_RUN_RETRY_SPIN_PERIOD)
+    g_thread_yield ();
+  else
+    g_usleep (GUM_RUN_RETRY_SLEEP_INTERVAL);
+}
+
+gboolean
+_gum_stalker_run_retry_has_expired (gint64 started,
+                                    guint attempts)
+{
+  return attempts >= GUM_RUN_RETRY_MIN_ATTEMPTS &&
+      g_get_monotonic_time () - started >= GUM_RUN_RETRY_DEADLINE;
+}
+
+#ifndef HAVE_MIPS
+
+const gchar *
+gum_stalker_get_cache_dir (GumStalker * self)
+{
+  return self->cache_dir;
+}
+
+gboolean
+gum_stalker_set_cache_dir (GumStalker * self,
+                           const gchar * path,
+                           GError ** error)
+{
+  GumStalkerCache * cache = NULL;
+
+  if (path != NULL)
+  {
+    if (!gum_stalker_identify_own_cache_unit (self, error))
+      return FALSE;
+
+    cache = _gum_stalker_cache_new (path, error);
+    if (cache == NULL)
+      return FALSE;
+  }
+
+  GUM_STALKER_LOCK (self);
+
+  g_free (self->cache_dir);
+  self->cache_dir = g_strdup (path);
+
+  if (self->cache != NULL)
+  {
+    _gum_stalker_cache_flush (self->cache);
+    _gum_stalker_cache_unref (self->cache);
+  }
+  self->cache = cache;
+  if (cache != NULL)
+  {
+    _gum_stalker_cache_set_journal_threshold (cache,
+        self->cache_journal_threshold);
+    _gum_stalker_cache_set_image_growth_limit (cache,
+        self->cache_image_growth_limit);
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return TRUE;
+}
+
+gboolean
+gum_stalker_check_cache_support (GumStalker * self,
+                                 GError ** error)
+{
+  return gum_stalker_identify_own_cache_unit (self, error);
+}
+
+static gboolean
+gum_stalker_identify_own_cache_unit (GumStalker * self,
+                                     GError ** error)
+{
+  if (!_gum_stalker_can_cache_generated_code (error) ||
+      !_gum_stalker_cache_fs_check_support (error))
+  {
+    return FALSE;
+  }
+
+  if (!_gum_stalker_generated_code_is_thread_agnostic () ||
+      self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT)
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Stalker's code cache is unavailable in this process: unable to "
+        "discover the thread-local storage layout");
+    return FALSE;
+  }
+
+  if (!_gum_stalker_cache_can_identify_own_unit () ||
+      self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_OWN_UNIT)
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Stalker's code cache is unavailable in this process: unable to "
+        "identify the image containing Gum, as it has no unique ID and is "
+        "not mapped from a file");
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+void
+_gum_stalker_finalize_cache (GumStalker * self)
+{
+  if (self->cache != NULL)
+  {
+    _gum_stalker_cache_flush (self->cache);
+    _gum_stalker_cache_unref (self->cache);
+  }
+  g_free (self->cache_dir);
+}
+
+void
+_gum_stalker_flush_caches (GumStalker * self)
+{
+  GSList * cur;
+
+  if (self->cache != NULL)
+    _gum_stalker_cache_flush (self->cache);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * ctx = cur->data;
+
+    if (ctx->store->cache != NULL && ctx->store->cache != self->cache)
+      _gum_stalker_cache_flush (ctx->store->cache);
+  }
+}
+
+void
+_gum_stalker_set_cache_image_span_size (GumStalker * self,
+                                        gsize size)
+{
+  self->cache_image_span_size = size;
+}
+
+void
+_gum_stalker_set_cache_journal_threshold (GumStalker * self,
+                                          gsize size)
+{
+  GUM_STALKER_LOCK (self);
+
+  self->cache_journal_threshold = size;
+  if (self->cache != NULL)
+    _gum_stalker_cache_set_journal_threshold (self->cache, size);
+
+  GUM_STALKER_UNLOCK (self);
+}
+
+void
+_gum_stalker_set_cache_image_growth_limit (GumStalker * self,
+                                           gsize size)
+{
+  GUM_STALKER_LOCK (self);
+
+  self->cache_image_growth_limit = size;
+  if (self->cache != NULL)
+    _gum_stalker_cache_set_image_growth_limit (self->cache, size);
+
+  GUM_STALKER_UNLOCK (self);
+}
+
+void
+_gum_stalker_set_cache_load_mode (GumStalker * self,
+                                  GumStalkerCacheLoadMode mode)
+{
+  self->cache_load_mode = mode;
+}
+
+void
+_gum_stalker_set_cache_obstacle (GumStalker * self,
+                                 GumStalkerCacheObstacle obstacle)
+{
+  self->cache_obstacle = obstacle;
+}
+
+guint
+_gum_stalker_get_cached_block_loads (GumStalker * self)
+{
+  return g_atomic_int_get (&self->cached_block_loads);
+}
+
+guint
+_gum_stalker_count_summoned_image_blocks (GumStalker * self,
+                                          GumThreadId thread_id,
+                                          guint * n_blocks)
+{
+  guint n_summoned = 0;
+  GSList * cur;
+
+  *n_blocks = 0;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * ctx = cur->data;
+    GumCodeStore * store = ctx->store;
+    GumMetalHashTableIter iter;
+    GumStoreImage * image;
+
+    if (ctx->thread_id != thread_id)
+      continue;
+
+    gum_spinlock_acquire (&store->code_lock);
+
+    gum_metal_hash_table_iter_init (&iter, store->images);
+    while (gum_metal_hash_table_iter_next (&iter, NULL, (gpointer *) &image))
+    {
+      guint i;
+
+      if (image->spans == NULL)
+        continue;
+
+      for (i = 0; i != image->n_blocks; i++)
+      {
+        GumExecBlock * block = _gum_store_image_get_block (image, i);
+
+        if (_gum_exec_block_enters_through (block,
+              _gum_exec_block_get_trampoline (block)))
+        {
+          n_summoned++;
+        }
+      }
+
+      *n_blocks += image->n_blocks;
+    }
+
+    gum_spinlock_release (&store->code_lock);
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return n_summoned;
+}
+
+#endif
+
+gboolean
+_gum_stalker_shares_code_stores (GumStalker * self)
+{
+#ifdef GUM_HAVE_SHARED_CODE_STORES
+  return self->uses_thread_cells &&
+      self->code_write_mode != GUM_CODE_WRITE_WHILE_THAWED;
+#else
+  return FALSE;
+#endif
+}
+
 static void
 gum_stalker_transformer_default_init (GumStalkerTransformerInterface * iface)
 {
@@ -773,6 +1149,142 @@ gum_stalker_transformer_make_excluding (GumStalkerTransformer * transformer,
 }
 
 /**
+ * gum_stalker_transformer_make_cacheable:
+ * @transformer: (nullable): the transformer to recompile code with, or %NULL
+ *   for the default one
+ * @cache_key: (not nullable): identifies what @transformer emits
+ * @regions: (array length=n_regions) (nullable): memory that the emitted code
+ *   may refer to, laid out the same way in every run
+ * @n_regions: the number of regions in @regions
+ * @user_data_use: how the emitted code reaches the user data of the follow
+ * @restore: (nullable) (scope notified) (closure data) (destroy data_destroy):
+ *   function called instead of @transformer when blocks are loaded from the
+ *   cache, or %NULL
+ * @data: (nullable): data to pass to @restore
+ * @data_destroy: (nullable): function to destroy @data
+ *
+ * Creates a #GumStalkerTransformer that recompiles code with @transformer, and
+ * whose output may be kept in the code cache configured through
+ * [method@Gum.Stalker.set_cache_dir], keyed by @cache_key.
+ *
+ * In doing so you vouch that the code @transformer emits for a block is
+ * determined by the code of that block and by @cache_key alone. When a block is
+ * loaded from the cache @transformer is not consulted, so it must not rely on
+ * side effects of being called; @restore gets to redo those instead.
+ * Per-run state must be reached through
+ * [method@Gum.StalkerIterator.get_user_data_reg] rather than baked into the
+ * code. The emitted code may refer to the block itself, to loaded images, and
+ * to @regions; raw instructions and bytes are taken to be position-independent.
+ * A block whose code refers to any other memory is compiled every time, as is a
+ * block marked through [method@Gum.StalkerIterator.mark_uncacheable].
+ * GUM_COMPILE events are emitted for loaded blocks too.
+ *
+ * Blocks are restored in bulk: loading the cached code of a module makes one
+ * call to @restore covering all of its blocks that are usable, and a block
+ * loaded on its own makes a call with only that block. A restored block is
+ * available to run, not run: it may run many times, or never, and later blocks
+ * may run without Stalker being entered, so @restore must make each block
+ * ready to run before returning. The blocks and results it is handed are only
+ * valid for the duration of the call. Each result starts out as
+ * %GUM_STALKER_RESTORE_ACCEPTED. Set it to %GUM_STALKER_RESTORE_REJECTED to
+ * have the block transformed as usual instead, or to
+ * %GUM_STALKER_RESTORE_DEFERRED to keep the block out of service for now:
+ * each time execution reaches it, @restore is asked again about that block
+ * alone, and while the answer stays deferred the block runs as transformed
+ * by @transformer, which is asked to transform it once, without the cached
+ * block being given up.
+ *
+ * The requested block given to @restore is the one of the offered blocks that
+ * Stalker would be asking @transformer to transform right now if there were
+ * no cache: the block whose lookup led to the call, whether execution is
+ * about to enter it or it is being prefetched through
+ * [method@Gum.Stalker.prefetch]. When the cached code of a module is loaded,
+ * that is the block whose lookup caused the load; a block loaded on its own,
+ * and a deferred block being asked about again, are the requested block of
+ * their call. It is %NULL only when the block being looked up is not among
+ * those offered, such as when its cached code is no longer valid; that block
+ * is then either offered in a call of its own or transformed by
+ * @transformer. To have just the block being looked up transformed afresh,
+ * reject the requested block and accept the others, and when it is %NULL,
+ * accept them all. Either way, none of the other blocks needs to enter
+ * Stalker before it runs.
+ *
+ * @restore is called from inside Stalker, at whatever point the followed
+ * thread entered it, which may be in the middle of code that holds a lock. It
+ * must therefore not take locks that the thread may already hold, nor call
+ * code that does: if the thread entered Stalker inside the C library's
+ * environment functions, for instance, a call to g_getenv() from @restore
+ * waits for a lock that the thread itself holds, and it deadlocks or aborts.
+ * Like @transformer, @restore usually runs on the followed thread, but when
+ * [method@Gum.Stalker.follow] starts following another thread, the first
+ * block is obtained on the thread that called it, while the followed thread
+ * is suspended wherever it happened to be. That thread may hold any lock,
+ * including those of the memory allocator, and a lock it holds is not
+ * released until @restore returns, so @restore must not take any lock that
+ * other code may hold. A deferred block costs an entry into Stalker and a call
+ * to @restore every time it runs, until the answer is accepted or rejected,
+ * so deferral is meant for a short-lived "not yet", not for filtering blocks
+ * out for good.
+ *
+ * The user data of a follow is what @transformer returns for the followed
+ * thread, such as the data given to
+ * [func@Gum.StalkerTransformer.make_from_callback]. Generated code reaches it
+ * at run time through [method@Gum.StalkerIterator.get_user_data_reg], and a
+ * callout whose data is the user data, without a destroy notify, is called with
+ * the user data of the thread running it. With %GUM_STALKER_USER_DATA_EMBEDDED
+ * the emitted code may also contain the address of the user data; a block
+ * loaded from the cache has it replaced by the user data of the loading follow.
+ * Threads then only share code when followed with the same user data.
+ *
+ * With %GUM_STALKER_USER_DATA_INDIRECT you vouch that the emitted code reaches
+ * the user data only at run time, in the two ways above, and threads followed
+ * with different user data share code. The transformer of the follow that
+ * created the shared code keeps being called to compile blocks for every thread
+ * sharing it, receiving the user data of that follow, for as long as any of
+ * those threads is followed. It must therefore not embed that pointer in the
+ * code, and whatever it dereferences while compiling must stay valid that long.
+ * Blocks cached under one use are never loaded under the other.
+ *
+ * A reference into a region is resolved against the region of the same name
+ * when the block is loaded, so a later follow must declare it for the block to
+ * be used.
+ *
+ * Returns: (transfer full): a newly created #GumStalkerTransformer
+ */
+GumStalkerTransformer *
+gum_stalker_transformer_make_cacheable (GumStalkerTransformer * transformer,
+                                        const gchar * cache_key,
+                                        const GumStalkerCacheRegion * regions,
+                                        guint n_regions,
+                                        GumStalkerUserDataUse user_data_use,
+                                        GumStalkerRestoreBlocksFunc restore,
+                                        gpointer data,
+                                        GDestroyNotify data_destroy)
+{
+  GumCacheableStalkerTransformer * self;
+  guint i;
+
+  self = g_object_new (GUM_TYPE_CACHEABLE_STALKER_TRANSFORMER, NULL);
+  self->transformer = (transformer != NULL)
+      ? g_object_ref (transformer)
+      : gum_stalker_transformer_make_default ();
+  self->cache_key = g_strdup (cache_key);
+  for (i = 0; i != n_regions; i++)
+  {
+    GumStalkerCacheRegion region = regions[i];
+
+    region.name = g_strdup (region.name);
+    g_array_append_val (self->regions, region);
+  }
+  self->user_data_use = user_data_use;
+  self->restore = restore;
+  self->restore_data = data;
+  self->restore_data_destroy = data_destroy;
+
+  return GUM_STALKER_TRANSFORMER (self);
+}
+
+/**
  * gum_stalker_transformer_transform_block:
  * @self: a #GumStalkerTransformer
  * @iterator: iterator over the instructions of the block being recompiled
@@ -797,6 +1309,27 @@ gum_stalker_transformer_transform_block (GumStalkerTransformer * self,
   iface->transform_block (self, iterator, output);
 }
 
+/**
+ * gum_stalker_transformer_get_cache_key:
+ * @self: a #GumStalkerTransformer
+ *
+ * Gets the key under which the code @self emits may be cached; see
+ * [func@Gum.StalkerTransformer.make_cacheable].
+ *
+ * Returns: (nullable): the cache key, or %NULL if the code must not be cached
+ */
+const gchar *
+gum_stalker_transformer_get_cache_key (GumStalkerTransformer * self)
+{
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (self);
+
+  if (iface->get_cache_key == NULL)
+    return NULL;
+
+  return iface->get_cache_key (self);
+}
+
 static void
 gum_default_stalker_transformer_class_init (
     GumDefaultStalkerTransformerClass * klass)
@@ -810,6 +1343,7 @@ gum_default_stalker_transformer_iface_init (gpointer g_iface,
   GumStalkerTransformerInterface * iface = g_iface;
 
   iface->transform_block = gum_default_stalker_transformer_transform_block;
+  iface->get_cache_key = gum_default_stalker_transformer_get_cache_key;
 }
 
 static void
@@ -827,6 +1361,13 @@ gum_default_stalker_transformer_transform_block (
   {
     gum_stalker_iterator_keep (iterator);
   }
+}
+
+static const gchar *
+gum_default_stalker_transformer_get_cache_key (
+    GumStalkerTransformer * transformer)
+{
+  return "default";
 }
 
 static void
@@ -905,6 +1446,12 @@ gum_excluding_stalker_transformer_iface_init (gpointer g_iface,
   iface->transform_block = gum_excluding_stalker_transformer_transform_block;
   iface->get_user_data = gum_excluding_stalker_transformer_get_user_data;
   iface->get_exclusions = gum_excluding_stalker_transformer_get_exclusions;
+  iface->get_cache_key = gum_excluding_stalker_transformer_get_cache_key;
+  iface->get_cache_regions =
+      gum_excluding_stalker_transformer_get_cache_regions;
+  iface->get_user_data_use =
+      gum_excluding_stalker_transformer_get_user_data_use;
+  iface->restore_blocks = gum_excluding_stalker_transformer_restore_blocks;
 }
 
 static void
@@ -978,6 +1525,237 @@ gum_excluding_stalker_transformer_get_exclusions (
   *n_exclusions = self->exclusions->len;
 
   return (const GumMemoryRange *) self->exclusions->data;
+}
+
+static const gchar *
+gum_excluding_stalker_transformer_get_cache_key (
+    GumStalkerTransformer * transformer)
+{
+  GumExcludingStalkerTransformer * self =
+      (GumExcludingStalkerTransformer *) transformer;
+
+  return gum_stalker_transformer_get_cache_key (self->transformer);
+}
+
+static const GumStalkerCacheRegion *
+gum_excluding_stalker_transformer_get_cache_regions (
+    GumStalkerTransformer * transformer,
+    guint * n_regions)
+{
+  GumExcludingStalkerTransformer * self =
+      (GumExcludingStalkerTransformer *) transformer;
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (self->transformer);
+
+  if (iface->get_cache_regions == NULL)
+  {
+    *n_regions = 0;
+    return NULL;
+  }
+
+  return iface->get_cache_regions (self->transformer, n_regions);
+}
+
+static GumStalkerUserDataUse
+gum_excluding_stalker_transformer_get_user_data_use (
+    GumStalkerTransformer * transformer)
+{
+  GumExcludingStalkerTransformer * self =
+      (GumExcludingStalkerTransformer *) transformer;
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (self->transformer);
+
+  if (iface->get_user_data_use == NULL)
+    return GUM_STALKER_USER_DATA_EMBEDDED;
+
+  return iface->get_user_data_use (self->transformer);
+}
+
+static void
+gum_excluding_stalker_transformer_restore_blocks (
+    GumStalkerTransformer * transformer,
+    const GumStalkerCachedBlock * available_blocks,
+    guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
+    GumStalkerRestoreResult * results)
+{
+  GumExcludingStalkerTransformer * self =
+      (GumExcludingStalkerTransformer *) transformer;
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (self->transformer);
+
+  if (iface->restore_blocks == NULL)
+    return;
+
+  iface->restore_blocks (self->transformer, available_blocks, n_blocks,
+      requested_block, results);
+}
+
+static void
+gum_cacheable_stalker_transformer_class_init (
+    GumCacheableStalkerTransformerClass * klass)
+{
+  GObjectClass * object_class = G_OBJECT_CLASS (klass);
+
+  object_class->dispose = gum_cacheable_stalker_transformer_dispose;
+  object_class->finalize = gum_cacheable_stalker_transformer_finalize;
+}
+
+static void
+gum_cacheable_stalker_transformer_iface_init (gpointer g_iface,
+                                              gpointer iface_data)
+{
+  GumStalkerTransformerInterface * iface = g_iface;
+
+  iface->transform_block = gum_cacheable_stalker_transformer_transform_block;
+  iface->get_user_data = gum_cacheable_stalker_transformer_get_user_data;
+  iface->get_exclusions = gum_cacheable_stalker_transformer_get_exclusions;
+  iface->get_cache_key = gum_cacheable_stalker_transformer_get_cache_key;
+  iface->get_cache_regions =
+      gum_cacheable_stalker_transformer_get_cache_regions;
+  iface->get_user_data_use =
+      gum_cacheable_stalker_transformer_get_user_data_use;
+  iface->restore_blocks = gum_cacheable_stalker_transformer_restore_blocks;
+}
+
+static void
+gum_cacheable_stalker_transformer_init (GumCacheableStalkerTransformer * self)
+{
+  self->regions = g_array_new (FALSE, FALSE, sizeof (GumStalkerCacheRegion));
+}
+
+static void
+gum_cacheable_stalker_transformer_dispose (GObject * object)
+{
+  GumCacheableStalkerTransformer * self =
+      GUM_CACHEABLE_STALKER_TRANSFORMER (object);
+
+  g_clear_object (&self->transformer);
+
+  if (self->restore_data_destroy != NULL)
+  {
+    self->restore_data_destroy (self->restore_data);
+    self->restore_data_destroy = NULL;
+  }
+
+  G_OBJECT_CLASS (gum_cacheable_stalker_transformer_parent_class)->dispose (
+      object);
+}
+
+static void
+gum_cacheable_stalker_transformer_finalize (GObject * object)
+{
+  GumCacheableStalkerTransformer * self =
+      GUM_CACHEABLE_STALKER_TRANSFORMER (object);
+  guint i;
+
+  for (i = 0; i != self->regions->len; i++)
+  {
+    GumStalkerCacheRegion * region =
+        &g_array_index (self->regions, GumStalkerCacheRegion, i);
+
+    g_free ((gchar *) region->name);
+  }
+  g_array_unref (self->regions);
+
+  g_free (self->cache_key);
+
+  G_OBJECT_CLASS (gum_cacheable_stalker_transformer_parent_class)->finalize (
+      object);
+}
+
+static void
+gum_cacheable_stalker_transformer_transform_block (
+    GumStalkerTransformer * transformer,
+    GumStalkerIterator * iterator,
+    GumStalkerOutput * output)
+{
+  GumCacheableStalkerTransformer * self =
+      (GumCacheableStalkerTransformer *) transformer;
+
+  gum_stalker_transformer_transform_block (self->transformer, iterator,
+      output);
+}
+
+static gpointer
+gum_cacheable_stalker_transformer_get_user_data (
+    GumStalkerTransformer * transformer,
+    GumThreadId thread_id)
+{
+  GumCacheableStalkerTransformer * self =
+      (GumCacheableStalkerTransformer *) transformer;
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (self->transformer);
+
+  if (iface->get_user_data == NULL)
+    return NULL;
+
+  return iface->get_user_data (self->transformer, thread_id);
+}
+
+static const GumMemoryRange *
+gum_cacheable_stalker_transformer_get_exclusions (
+    GumStalkerTransformer * transformer,
+    GumThreadId thread_id,
+    guint * n_exclusions)
+{
+  GumCacheableStalkerTransformer * self =
+      (GumCacheableStalkerTransformer *) transformer;
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (self->transformer);
+
+  if (iface->get_exclusions == NULL)
+  {
+    *n_exclusions = 0;
+    return NULL;
+  }
+
+  return iface->get_exclusions (self->transformer, thread_id, n_exclusions);
+}
+
+static const gchar *
+gum_cacheable_stalker_transformer_get_cache_key (
+    GumStalkerTransformer * transformer)
+{
+  return ((GumCacheableStalkerTransformer *) transformer)->cache_key;
+}
+
+static const GumStalkerCacheRegion *
+gum_cacheable_stalker_transformer_get_cache_regions (
+    GumStalkerTransformer * transformer,
+    guint * n_regions)
+{
+  GumCacheableStalkerTransformer * self =
+      (GumCacheableStalkerTransformer *) transformer;
+
+  *n_regions = self->regions->len;
+
+  return (const GumStalkerCacheRegion *) self->regions->data;
+}
+
+static GumStalkerUserDataUse
+gum_cacheable_stalker_transformer_get_user_data_use (
+    GumStalkerTransformer * transformer)
+{
+  return ((GumCacheableStalkerTransformer *) transformer)->user_data_use;
+}
+
+static void
+gum_cacheable_stalker_transformer_restore_blocks (
+    GumStalkerTransformer * transformer,
+    const GumStalkerCachedBlock * available_blocks,
+    guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
+    GumStalkerRestoreResult * results)
+{
+  GumCacheableStalkerTransformer * self =
+      (GumCacheableStalkerTransformer *) transformer;
+
+  if (self->restore == NULL)
+    return;
+
+  self->restore (available_blocks, n_blocks, requested_block, results,
+      self->restore_data);
 }
 
 /**
@@ -1077,6 +1855,26 @@ gum_excluding_stalker_transformer_get_exclusions (
  * called again.
  */
 
+/**
+ * gum_stalker_iterator_set_cache_data:
+ * @self: a #GumStalkerIterator
+ * @data: (array length=size) (element-type guint8): data to keep with the block
+ * @size: size of @data in bytes
+ *
+ * Attaches @data to the block being transformed, so that it is stored with the
+ * block in the code cache and handed back to the restore function given to
+ * [func@Gum.StalkerTransformer.make_cacheable] when the block is loaded. The
+ * data is copied. Has no effect when the block is not being cached.
+ */
+
+/**
+ * gum_stalker_iterator_mark_uncacheable:
+ * @self: a #GumStalkerIterator
+ *
+ * Keeps the block being transformed out of the code cache, so that it is
+ * transformed again in a later run.
+ */
+
 static void
 gum_stalker_observer_default_init (GumStalkerObserverInterface * iface)
 {
@@ -1167,12 +1965,13 @@ gum_stalker_observer_switch_callback (GumStalkerObserver * observer,
       target);
 }
 
-#if !defined (HAVE_I386) && !defined (HAVE_ARM64)
+#if !defined (HAVE_I386) && !defined (HAVE_ARM) && !defined (HAVE_ARM64)
 
 gboolean
 gum_stalker_get_current_stack_range (GumStalker * self,
                                      gpointer * base,
-                                     gpointer * top)
+                                     gpointer * top,
+                                     gpointer * suspended_sp)
 {
   return FALSE;
 }

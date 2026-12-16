@@ -27,8 +27,13 @@
 #if defined (HAVE_LINUX) && defined (HAVE_SYS_AUXV_H)
 # include <sys/auxv.h>
 #endif
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 # include <unistd.h>
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+# include <link.h>
+#endif
+#ifdef HAVE_LINUX
 # include <sys/prctl.h>
 # include <sys/ptrace.h>
 # include <sys/wait.h>
@@ -69,6 +74,12 @@ TESTLIST_BEGIN (process)
 #ifndef HAVE_WINDOWS
   TESTENTRY (adopted_thread_can_be_finalized)
 #endif
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+  TESTENTRY (modified_thread_should_keep_result_of_system_call)
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+  TESTENTRY (thread_holding_loader_lock_can_be_modified)
 #endif
   TESTENTRY (module_can_be_loaded)
   TESTENTRY (module_imports)
@@ -128,6 +139,12 @@ typedef struct _TestThreadContext TestThreadContext;
 typedef struct _TestRangeContext TestRangeContext;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef struct _TestStackLeakProbe TestStackLeakProbe;
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+typedef struct _TestBlockedReader TestBlockedReader;
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+typedef struct _TestLoaderLockHolder TestLoaderLockHolder;
+#endif
 
 struct _TestForEachContext
 {
@@ -164,6 +181,25 @@ struct _TestStackLeakProbe
   guint8 * marker_address;
   gboolean thread_was_cloaked;
 };
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+struct _TestBlockedReader
+{
+  gint fds[2];
+  volatile GumThreadId thread_id;
+  gssize result;
+};
+#endif
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+struct _TestLoaderLockHolder
+{
+  volatile GumThreadId thread_id;
+  volatile gint inside;
+  volatile gint modified;
+  volatile gint released;
+};
+#endif
 
 #ifdef HAVE_DARWIN
 
@@ -207,6 +243,19 @@ static gpointer leave_marker_on_stack (gpointer data);
 #ifndef HAVE_WINDOWS
 static gpointer check_thread_is_cloaked (gpointer data);
 static void * adopt_into_glib (void * data);
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+static gpointer read_one_byte (gpointer data);
+static void complete_read_meanwhile (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+static gpointer hold_loader_lock (gpointer data);
+static int wait_inside_loader (struct dl_phdr_info * info, size_t size,
+    void * data);
+static gpointer modify_loader_lock_holder (gpointer data);
+static void note_modification (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
 #endif
 
 static gboolean store_import_details_if_test_symbol (
@@ -964,6 +1013,140 @@ adopt_into_glib (void * data)
   *adopted = g_thread_self () != NULL;
 
   return NULL;
+}
+
+#endif
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+
+TESTCASE (modified_thread_should_keep_result_of_system_call)
+{
+  TestBlockedReader reader;
+  GThread * thread;
+
+  g_assert_cmpint (pipe (reader.fds), ==, 0);
+  reader.thread_id = 0;
+  reader.result = -1;
+
+  thread = g_thread_new ("process-test-reader", read_one_byte, &reader);
+  while (reader.thread_id == 0)
+    g_thread_yield ();
+  test_util_await_thread_parked (reader.thread_id);
+
+  g_assert_true (gum_process_modify_thread (reader.thread_id,
+      complete_read_meanwhile, &reader, GUM_MODIFY_THREAD_FLAGS_NONE));
+
+  g_thread_join (thread);
+  g_assert_cmpint (reader.result, ==, 1);
+
+  close (reader.fds[0]);
+  close (reader.fds[1]);
+}
+
+static gpointer
+read_one_byte (gpointer data)
+{
+  TestBlockedReader * reader = data;
+  guint8 byte;
+
+  reader->thread_id = gum_process_get_current_thread_id ();
+  reader->result = read (reader->fds[0], &byte, sizeof (byte));
+
+  return NULL;
+}
+
+static void
+complete_read_meanwhile (GumThreadId thread_id,
+                         GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
+  TestBlockedReader * reader = user_data;
+
+  g_assert_cmpint (write (reader->fds[1], "x", 1), ==, 1);
+  g_usleep (G_USEC_PER_SEC / 10);
+}
+
+#endif
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+
+#define LOADER_LOCK_DEADLINE_SECONDS 10
+
+TESTCASE (thread_holding_loader_lock_can_be_modified)
+{
+  TestLoaderLockHolder holder = { 0, };
+  GThread * holder_thread, * modifier_thread;
+  gint64 deadline;
+  gboolean modified_while_held;
+
+  holder_thread = g_thread_new ("process-test-loader-lock", hold_loader_lock,
+      &holder);
+  while (!g_atomic_int_get (&holder.inside))
+    g_thread_yield ();
+
+  modifier_thread = g_thread_new ("process-test-modifier",
+      modify_loader_lock_holder, &holder);
+
+  deadline = g_get_monotonic_time () +
+      LOADER_LOCK_DEADLINE_SECONDS * G_USEC_PER_SEC;
+  while (!g_atomic_int_get (&holder.modified) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (G_USEC_PER_SEC / 100);
+  }
+  modified_while_held = g_atomic_int_get (&holder.modified);
+
+  g_atomic_int_set (&holder.released, TRUE);
+  g_thread_join (modifier_thread);
+  g_thread_join (holder_thread);
+
+  g_assert_true (modified_while_held);
+}
+
+static gpointer
+hold_loader_lock (gpointer data)
+{
+  TestLoaderLockHolder * holder = data;
+
+  holder->thread_id = gum_process_get_current_thread_id ();
+  dl_iterate_phdr (wait_inside_loader, holder);
+
+  return NULL;
+}
+
+static int
+wait_inside_loader (struct dl_phdr_info * info,
+                    size_t size,
+                    void * data)
+{
+  TestLoaderLockHolder * holder = data;
+
+  g_atomic_int_set (&holder->inside, TRUE);
+  while (!g_atomic_int_get (&holder->released))
+    g_usleep (G_USEC_PER_SEC / 1000);
+
+  return 1;
+}
+
+static gpointer
+modify_loader_lock_holder (gpointer data)
+{
+  TestLoaderLockHolder * holder = data;
+
+  g_assert_true (gum_process_modify_thread (holder->thread_id,
+      note_modification, holder, GUM_MODIFY_THREAD_FLAGS_NONE));
+
+  return NULL;
+}
+
+static void
+note_modification (GumThreadId thread_id,
+                   GumCpuContext * cpu_context,
+                   gpointer user_data)
+{
+  TestLoaderLockHolder * holder = user_data;
+
+  g_atomic_int_set (&holder->modified, TRUE);
 }
 
 #endif

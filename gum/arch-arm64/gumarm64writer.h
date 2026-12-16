@@ -34,7 +34,10 @@
 G_BEGIN_DECLS
 
 typedef struct _GumArm64Writer GumArm64Writer;
+typedef guint GumArm64Addressing;
 typedef guint GumArm64IndexMode;
+typedef struct _GumArm64Reference GumArm64Reference;
+typedef guint GumArm64ReferenceKind;
 
 /*
  * Valid values:
@@ -68,6 +71,17 @@ struct _GumArm64Writer
   GumMetalArray label_refs;
   GumMetalArray literal_refs;
   const guint32 * earliest_literal_insn;
+
+  GumMetalArray * reference_log;
+  GumArm64Addressing call_addressing;
+  gpointer literal_pool;
+  GumAddress literal_pool_pc;
+};
+
+enum _GumArm64Addressing
+{
+  GUM_ARM64_ADDRESSING_RELATIVE,
+  GUM_ARM64_ADDRESSING_ABSOLUTE,
 };
 
 enum _GumArm64IndexMode
@@ -75,6 +89,20 @@ enum _GumArm64IndexMode
   GUM_INDEX_POST_ADJUST   = 1,
   GUM_INDEX_SIGNED_OFFSET = 2,
   GUM_INDEX_PRE_ADJUST    = 3,
+};
+
+struct _GumArm64Reference
+{
+  GumArm64ReferenceKind kind;
+  GumAddress pc;
+  GumAddress target;
+};
+
+enum _GumArm64ReferenceKind
+{
+  GUM_ARM64_REFERENCE_ADDRESS_LITERAL,
+  GUM_ARM64_REFERENCE_INTEGER_LITERAL,
+  GUM_ARM64_REFERENCE_PC_RELATIVE,
 };
 
 GUM_API GumArm64Writer * gum_arm64_writer_new (gpointer code_address);
@@ -185,6 +213,9 @@ GUM_API gboolean gum_arm64_writer_put_ldr_reg_reg_offset (GumArm64Writer * self,
 GUM_API gboolean gum_arm64_writer_put_ldr_reg_reg_offset_mode (
     GumArm64Writer * self, arm64_reg dst_reg, arm64_reg src_reg,
     gssize src_offset, GumArm64IndexMode mode);
+GUM_API gboolean gum_arm64_writer_put_ldur_reg_reg_offset (
+    GumArm64Writer * self, arm64_reg dst_reg, arm64_reg src_reg,
+    gssize src_offset);
 GUM_API gboolean gum_arm64_writer_put_ldrsw_reg_reg_offset (
     GumArm64Writer * self, arm64_reg dst_reg, arm64_reg src_reg,
     gsize src_offset);
@@ -225,6 +256,8 @@ GUM_API gboolean gum_arm64_writer_put_and_reg_reg_imm (GumArm64Writer * self,
     arm64_reg dst_reg, arm64_reg left_reg, guint64 right_value);
 GUM_API gboolean gum_arm64_writer_put_eor_reg_reg_reg (GumArm64Writer * self,
     arm64_reg dst_reg, arm64_reg left_reg, arm64_reg right_reg);
+GUM_API gboolean gum_arm64_writer_put_eor_reg_reg_imm (GumArm64Writer * self,
+    arm64_reg dst_reg, arm64_reg left_reg, guint64 right_value);
 GUM_API gboolean gum_arm64_writer_put_ubfm (GumArm64Writer * self,
     arm64_reg dst_reg, arm64_reg src_reg, guint8 imms, guint8 immr);
 GUM_API gboolean gum_arm64_writer_put_lsl_reg_imm (GumArm64Writer * self,

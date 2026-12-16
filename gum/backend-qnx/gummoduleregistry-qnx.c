@@ -22,6 +22,8 @@ static gchar * gum_resolve_path (const gchar * path);
 
 static void * gum_ldd_handler;
 
+extern struct r_debug _r_debug;
+
 void
 _gum_module_registry_activate (GumModuleRegistry * self)
 {
@@ -33,6 +35,12 @@ void
 _gum_module_registry_deactivate (GumModuleRegistry * self)
 {
   __ldd_deregister_eh (gum_ldd_handler);
+}
+
+struct r_debug *
+_gum_module_registry_find_r_debug (void)
+{
+  return &_r_debug;
 }
 
 static int
@@ -50,7 +58,7 @@ gum_module_registry_on_ldd_event (Ldd_Eh_Data_t * ehd,
     const gchar * path;
     GumMemoryRange range;
     const Elf32_Phdr * phdr;
-    GumAddress bias, lowest, highest;
+    GumAddress lowest, highest;
     gsize page_size_mask;
     guint i;
     GumNativeModule * module;
@@ -61,14 +69,12 @@ gum_module_registry_on_ldd_event (Ldd_Eh_Data_t * ehd,
       g_assert (resolved_path != NULL);
 
       path = resolved_path;
-      bias = 0;
     }
     else
     {
       resolved_path = gum_resolve_path (map->l_path);
 
       path = resolved_path;
-      bias = map->l_addr;
     }
 
     lowest = ~0;
@@ -84,7 +90,7 @@ gum_module_registry_on_ldd_event (Ldd_Eh_Data_t * ehd,
         highest = MAX (h->p_vaddr + h->p_memsz, highest);
       }
     }
-    range.base_address = bias + lowest;
+    range.base_address = (ehdr->e_type == ET_EXEC) ? lowest : map->l_addr;
     range.size = highest - lowest;
 
     module = _gum_native_module_make (path, &range, gum_create_module_handle,

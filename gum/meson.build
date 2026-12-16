@@ -63,6 +63,7 @@ gum_sources = [
   'gumdarwingrafter.c',
   'gumelfmodule.c',
   'gumelfmoduleresolver.c',
+  'gumelfwriter.c',
   'gumexceptor.c',
   'gumunwindbroker.c',
   'gumeventsink.c',
@@ -133,6 +134,8 @@ if host_os_family == 'windows'
     'backend-windows' / 'gumwindowsmoduleresolver.c',
     'backend-windows' / 'gumpemapper.c',
     'backend-windows' / 'gumtls-windows.c',
+    'gumstalkercache.c',
+    'backend-windows' / 'gumstalkercache-windows.c',
     'backend-dbghelp' / 'gumdbghelp.c',
     'backend-dbghelp' / 'gumdbghelpbacktracer.c',
     'backend-dbghelp' / 'gumsymbolutil-dbghelp.c',
@@ -170,6 +173,10 @@ if host_os_family == 'darwin'
     'backend-darwin' / 'gumunwindbroker-darwin.c',
     'backend-darwin' / 'gummachomapper.c',
     'backend-darwin' / 'gumdarwinmoduleresolver.c',
+    'gumstalkercache.c',
+    'gummachowriter.c',
+    'backend-darwin' / 'gumstalkercache-darwin.c',
+    'backend-posix' / 'gumstalkercache-posix.c',
   ]
   if have_ptrauth
     gum_sources += 'backend-posix' / 'gumexceptor-arm64e.S'
@@ -198,6 +205,9 @@ if host_os_family == 'linux'
     'backend-posix' / 'gumtls-posix.c',
     'backend-posix' / 'gumexceptor-posix.c',
     'backend-linux' / 'gumunwindbroker-linux.c',
+    'gumstalkercache.c',
+    'backend-elf' / 'gumstalkercache-elf.c',
+    'backend-posix' / 'gumstalkercache-posix.c',
   ]
   if host_os == 'android'
     gum_backend_headers += [
@@ -219,6 +229,11 @@ if host_os_family == 'freebsd'
     'backend-freebsd' / 'gumprocess-freebsd.c',
     'backend-freebsd' / 'gumthreadregistry-freebsd.c',
     'backend-freebsd' / 'gummodule-freebsd.c',
+  ]
+  if not host_is_prospero
+    gum_sources += 'backend-freebsd' / 'gumstatictls-freebsd.c'
+  endif
+  gum_sources += [
     'backend-posix' / 'gumtls-posix.c',
     'backend-posix' / 'gumexceptor-posix.c',
   ]
@@ -228,9 +243,17 @@ if host_os_family == 'freebsd'
       'backend-prospero' / 'gumprocess-prospero.c',
       'backend-prospero' / 'gummoduleregistry-prospero.c',
       'backend-prospero' / 'gummodule-prospero.c',
+      'gumstalkercache.c',
+      'backend-posix' / 'gumstalkercache-posix.c',
+      'backend-prospero' / 'gumstalkercache-prospero.c',
     ]
   else
-    gum_sources += 'backend-freebsd' / 'gummoduleregistry-freebsd.c'
+    gum_sources += [
+      'gumstalkercache.c',
+      'backend-elf' / 'gumstalkercache-elf.c',
+      'backend-posix' / 'gumstalkercache-posix.c',
+      'backend-freebsd' / 'gummoduleregistry-freebsd.c',
+    ]
   endif
 endif
 
@@ -247,6 +270,9 @@ if host_os_family == 'qnx'
     'backend-posix' / 'gummemory-posix.c',
     'backend-posix' / 'gumtls-posix.c',
     'backend-posix' / 'gumexceptor-posix.c',
+    'gumstalkercache.c',
+    'backend-elf' / 'gumstalkercache-elf.c',
+    'backend-posix' / 'gumstalkercache-posix.c',
   ]
 endif
 
@@ -264,6 +290,8 @@ if host_os_family == 'none'
     'backend-barebone' / 'gummodule-barebone.c',
     'backend-barebone' / 'gumtls-barebone.c',
     'backend-barebone' / 'gumsymbolutil-barebone.c',
+    'gumstalkercache.c',
+    'backend-barebone' / 'gumstalkercache-barebone.c',
     'backend-barebone' / 'gumbarebonestream.c',
   ]
 endif
@@ -293,6 +321,14 @@ if host_arch in ['x86', 'x86_64']
     'backend-x86' / 'gumprocess-x86.c',
     'backend-x86' / 'guminterceptor-x86.c',
     'backend-x86' / 'gumstalker-x86.c',
+    'gumexecctxslot.c',
+    'gumcodestore.c',
+    'gumexecblock.c',
+    'gumcachedblock.c',
+    'gumblockrecorder.c',
+    'gumcacheimage.c',
+    'gumstoreimage.c',
+    'gumcacheimagebuilder.c',
   ]
   if cc.get_argument_syntax() != 'msvc'
     gum_sources += 'backend-x86' / 'gumstalker-x86-glue.S'
@@ -321,6 +357,14 @@ if host_arch == 'arm'
     'backend-arm' / 'guminterceptor-arm.c',
     'backend-arm' / 'gumstalker-arm.c',
     'backend-arm' / 'gumstalker-arm-glue.S',
+    'gumexecctxslot.c',
+    'gumcodestore.c',
+    'gumexecblock.c',
+    'gumcachedblock.c',
+    'gumblockrecorder.c',
+    'gumcacheimage.c',
+    'gumstoreimage.c',
+    'gumcacheimagebuilder.c',
   ]
 endif
 
@@ -340,6 +384,14 @@ if host_arch == 'arm64'
     'backend-arm64' / 'gumprocess-arm64.c',
     'backend-arm64' / 'guminterceptor-arm64.c',
     'backend-arm64' / 'gumstalker-arm64.c',
+    'gumexecctxslot.c',
+    'gumcodestore.c',
+    'gumexecblock.c',
+    'gumcachedblock.c',
+    'gumblockrecorder.c',
+    'gumcacheimage.c',
+    'gumstoreimage.c',
+    'gumcacheimagebuilder.c',
   ]
   if cc.get_argument_syntax() == 'msvc'
     gum_sources += [

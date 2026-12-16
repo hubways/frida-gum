@@ -13,7 +13,6 @@
 
 #include <intrin.h>
 #include <psapi.h>
-#include <tlhelp32.h>
 #include <winternl.h>
 
 #ifndef _MSC_VER
@@ -21,14 +20,49 @@
 # pragma GCC diagnostic ignored "-Warray-bounds"
 #endif
 
+#ifndef CONTEXT_EXCEPTION_REQUEST
+# define CONTEXT_EXCEPTION_ACTIVE    0x08000000
+# define CONTEXT_SERVICE_ACTIVE      0x10000000
+# define CONTEXT_EXCEPTION_REQUEST   0x40000000
+# define CONTEXT_EXCEPTION_REPORTING 0x80000000
+#endif
+
 typedef enum {
   GUM_THREAD_QUERY_BASIC_INFORMATION,
   GUM_THREAD_QUERY_SET_WIN32_START_ADDRESS = 9,
 } GumThreadInfoClass;
 
+typedef enum {
+  GUM_SYSTEM_QUERY_PROCESS_INFORMATION = 5,
+} GumSystemInfoClass;
+
+typedef enum {
+  GUM_KERNEL_THREAD_INITIALIZED,
+  GUM_KERNEL_THREAD_READY,
+  GUM_KERNEL_THREAD_RUNNING,
+  GUM_KERNEL_THREAD_STANDBY,
+  GUM_KERNEL_THREAD_TERMINATED,
+  GUM_KERNEL_THREAD_WAITING,
+  GUM_KERNEL_THREAD_TRANSITION,
+  GUM_KERNEL_THREAD_DEFERRED_READY,
+} GumKernelThreadState;
+
+typedef enum {
+  GUM_WAIT_REASON_SUSPENDED = 5,
+  GUM_WAIT_REASON_WR_SUSPENDED = 12,
+} GumWaitReason;
+
+#define GUM_STATUS_SUCCESS              ((NTSTATUS) 0x00000000L)
+#define GUM_STATUS_INFO_LENGTH_MISMATCH ((NTSTATUS) 0xc0000004L)
+
 typedef NTSTATUS (WINAPI * GumQueryInformationThreadFunc) (HANDLE thread,
     GumThreadInfoClass klass, PVOID thread_information,
     ULONG thread_information_length, PULONG return_length);
+typedef NTSTATUS (WINAPI * GumQuerySystemInformationFunc) (
+    GumSystemInfoClass klass, PVOID system_information,
+    ULONG system_information_length, PULONG return_length);
+typedef struct _GumSystemThreadInformation GumSystemThreadInformation;
+typedef struct _GumSystemProcessInformation GumSystemProcessInformation;
 typedef struct _GumThreadBasicInformation GumThreadBasicInformation;
 typedef struct _GumThreadEnvironmentBlock GumThreadEnvironmentBlock;
 typedef struct _GumSetHardwareBreakpointContext GumSetHardwareBreakpointContext;
@@ -43,6 +77,49 @@ typedef BOOL (WINAPI * GumIsWow64ProcessFunc) (HANDLE process, BOOL * is_wow64);
 typedef BOOL (WINAPI * GumGetProcessInformationFunc) (HANDLE process,
     PROCESS_INFORMATION_CLASS process_information_class,
     void * process_information, DWORD process_information_size);
+
+struct _GumSystemThreadInformation
+{
+  LARGE_INTEGER kernel_time;
+  LARGE_INTEGER user_time;
+  LARGE_INTEGER create_time;
+  ULONG wait_time;
+  gpointer start_address;
+  CLIENT_ID client_id;
+  KPRIORITY priority;
+  LONG base_priority;
+  ULONG context_switches;
+  ULONG thread_state;
+  ULONG wait_reason;
+};
+
+struct _GumSystemProcessInformation
+{
+  ULONG next_entry_offset;
+  ULONG number_of_threads;
+  LARGE_INTEGER reserved[6];
+  UNICODE_STRING image_name;
+  KPRIORITY base_priority;
+  HANDLE unique_process_id;
+  HANDLE inherited_from_unique_process_id;
+  ULONG handle_count;
+  ULONG session_id;
+  ULONG_PTR unique_process_key;
+  SIZE_T peak_virtual_size;
+  SIZE_T virtual_size;
+  ULONG page_fault_count;
+  SIZE_T peak_working_set_size;
+  SIZE_T working_set_size;
+  SIZE_T quota_peak_paged_pool_usage;
+  SIZE_T quota_paged_pool_usage;
+  SIZE_T quota_peak_non_paged_pool_usage;
+  SIZE_T quota_non_paged_pool_usage;
+  SIZE_T pagefile_usage;
+  SIZE_T peak_pagefile_usage;
+  SIZE_T private_page_count;
+  IO_COUNTERS io_counters;
+  GumSystemThreadInformation threads[1];
+};
 
 struct _GumThreadBasicInformation
 {
@@ -82,8 +159,24 @@ struct _GumSetHardwareWatchpointContext
 };
 
 static void gum_deinit_libc_module (void);
-static gboolean gum_windows_query_thread_details (DWORD thread_id,
-    GumThreadFlags flags, GumThreadDetails * details, gpointer * storage);
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+static gboolean gum_windows_get_modifiable_thread_context (HANDLE thread,
+    CONTEXT * context);
+static DWORD gum_windows_query_wow64_transition (void);
+static gboolean gum_windows_context_is_inside_wow64 (const CONTEXT * context);
+static gboolean gum_windows_context_may_be_in_wow64_transit (
+    const CONTEXT * context);
+#endif
+static GumSystemProcessInformation * gum_windows_query_processes (void);
+static const GumSystemProcessInformation * gum_windows_find_current_process (
+    const GumSystemProcessInformation * processes);
+static const GumSystemThreadInformation * gum_windows_find_thread (
+    const GumSystemProcessInformation * process, GumThreadId thread_id);
+static gboolean gum_windows_query_thread_details (
+    const GumSystemThreadInformation * info, GumThreadFlags flags,
+    GumThreadDetails * details, gpointer * storage);
+static GumThreadState gum_thread_state_from_system_thread (
+    const GumSystemThreadInformation * info);
 static gboolean gum_process_enumerate_heap_ranges (HANDLE heap,
     GumFoundMallocRangeFunc func, gpointer user_data);
 static void gum_do_set_hardware_breakpoint (CONTEXT * ctx, gpointer user_data);
@@ -96,6 +189,7 @@ static gboolean gum_modify_debug_registers (GumThreadId thread_id,
     GumModifyDebugRegistersFunc func, gpointer user_data, GError ** error);
 
 static GumQueryInformationThreadFunc gum_get_query_information_thread (void);
+static GumQuerySystemInformationFunc gum_get_query_system_information (void);
 
 static GumModule * gum_libc_module;
 
@@ -213,14 +307,25 @@ gum_process_find_thread_by_id (GumThreadId thread_id,
                                GumThreadFlags flags)
 {
   GumThreadDetails * result = NULL;
+  GumSystemProcessInformation * processes;
+  const GumSystemThreadInformation * info;
   GumThreadDetails thread;
   gpointer storage;
 
-  if (gum_windows_query_thread_details (thread_id, flags, &thread, &storage))
+  processes = gum_windows_query_processes ();
+  if (processes == NULL)
+    return NULL;
+
+  info = gum_windows_find_thread (gum_windows_find_current_process (processes),
+      thread_id);
+  if (info != NULL &&
+      gum_windows_query_thread_details (info, flags, &thread, &storage))
   {
     result = gum_thread_details_copy (&thread);
     g_free (storage);
   }
+
+  VirtualFree (processes, 0, MEM_RELEASE);
 
   return result;
 }
@@ -243,8 +348,8 @@ gum_process_modify_thread (GumThreadId thread_id,
         = { 0, };
   GumCpuContext cpu_context;
 
-  thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
-      THREAD_SUSPEND_RESUME, FALSE, thread_id);
+  thread = OpenThread (THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT |
+      THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, thread_id);
   if (thread == NULL)
     goto beach;
 
@@ -253,8 +358,13 @@ gum_process_modify_thread (GumThreadId thread_id,
 
   context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER |
       CONTEXT_FLOATING_POINT;
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  if (!gum_windows_get_modifiable_thread_context (thread, &context))
+    goto beach;
+#else
   if (!GetThreadContext (thread, &context))
     goto beach;
+#endif
 
   gum_windows_parse_context (&context, &cpu_context);
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
@@ -278,59 +388,229 @@ beach:
   return success;
 }
 
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+
+static gboolean
+gum_windows_get_modifiable_thread_context (HANDLE thread,
+                                           CONTEXT * context)
+{
+  DWORD transition, context_flags, previous_eip, previous_esp;
+
+  transition = gum_windows_query_wow64_transition ();
+  context_flags = context->ContextFlags;
+  previous_eip = 0;
+  previous_esp = 0;
+
+  while (TRUE)
+  {
+    gboolean in_transit;
+
+    context->ContextFlags = context_flags | CONTEXT_EXCEPTION_REQUEST;
+    if (!GetThreadContext (thread, context))
+      return FALSE;
+
+    in_transit = gum_windows_context_may_be_in_wow64_transit (context) &&
+        (context->Eip != previous_eip || context->Esp != previous_esp);
+    previous_eip = context->Eip;
+    previous_esp = context->Esp;
+
+    if (context->Eip != transition &&
+        !gum_windows_context_is_inside_wow64 (context) &&
+        !in_transit)
+    {
+      break;
+    }
+
+    if (ResumeThread (thread) == (DWORD) -1)
+      return FALSE;
+
+    Sleep (1);
+
+    if (SuspendThread (thread) == (DWORD) -1)
+      return FALSE;
+  }
+
+  context->ContextFlags = context_flags;
+
+  return TRUE;
+}
+
+static DWORD
+gum_windows_query_wow64_transition (void)
+{
+  static gsize cached_result = 0;
+
+  if (g_once_init_enter (&cached_result))
+  {
+    const gpointer * slot;
+    DWORD transition = 0;
+
+    slot = GUM_FUNCPTR_TO_POINTER (GetProcAddress (
+        GetModuleHandleW (L"ntdll.dll"), "Wow64Transition"));
+    if (slot != NULL)
+      transition = (DWORD) GPOINTER_TO_SIZE (*slot);
+
+    g_once_init_leave (&cached_result, (gsize) transition + 1);
+  }
+
+  return (DWORD) (cached_result - 1);
+}
+
+static gboolean
+gum_windows_context_is_inside_wow64 (const CONTEXT * context)
+{
+  const DWORD state_flags = CONTEXT_EXCEPTION_REPORTING |
+      CONTEXT_SERVICE_ACTIVE | CONTEXT_EXCEPTION_ACTIVE;
+
+  return (context->ContextFlags & state_flags) ==
+      (CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE);
+}
+
+static gboolean
+gum_windows_context_may_be_in_wow64_transit (const CONTEXT * context)
+{
+  return (context->ContextFlags & CONTEXT_EXCEPTION_REPORTING) == 0 &&
+      _gum_windows_follows_wow64_transition_call (
+          GSIZE_TO_POINTER (context->Eip));
+}
+
+gboolean
+_gum_windows_follows_wow64_transition_call (const guint8 * pc)
+{
+  static const guint8 wow64_transition_call[] =
+      { 0x64, 0xff, 0x15, 0xc0, 0x00, 0x00, 0x00 };
+  GumPageProtection prot;
+  guint i;
+
+  if (GPOINTER_TO_SIZE (pc) % gum_query_page_size () <
+          sizeof (wow64_transition_call) &&
+      !(gum_memory_query_protection (pc - sizeof (wow64_transition_call),
+          &prot) && (prot & GUM_PAGE_READ) != 0))
+  {
+    return FALSE;
+  }
+
+  for (i = 1; i <= sizeof (wow64_transition_call); i++)
+  {
+    if (*(pc - i) !=
+        wow64_transition_call[sizeof (wow64_transition_call) - i])
+    {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+#endif
+
 void
 _gum_process_enumerate_threads (GumFoundThreadFunc func,
                                 gpointer user_data,
                                 GumThreadFlags flags)
 {
-  DWORD this_process_id;
-  HANDLE snapshot;
-  THREADENTRY32 entry;
+  GumSystemProcessInformation * processes;
+  const GumSystemProcessInformation * process;
   gboolean carry_on;
+  ULONG i;
 
-  this_process_id = GetCurrentProcessId ();
+  processes = gum_windows_query_processes ();
+  if (processes == NULL)
+    return;
 
-  snapshot = CreateToolhelp32Snapshot (TH32CS_SNAPTHREAD, 0);
-  if (snapshot == INVALID_HANDLE_VALUE)
-    goto beach;
-
-  entry.dwSize = sizeof (entry);
-  if (!Thread32First (snapshot, &entry))
-    goto beach;
+  process = gum_windows_find_current_process (processes);
 
   carry_on = TRUE;
-  do
+  for (i = 0; carry_on && i != process->number_of_threads; i++)
   {
-    if (RTL_CONTAINS_FIELD (&entry, entry.dwSize, th32OwnerProcessID) &&
-        entry.th32OwnerProcessID == this_process_id)
+    GumThreadDetails thread;
+    gpointer storage;
+
+    if (gum_windows_query_thread_details (&process->threads[i], flags, &thread,
+          &storage))
     {
-      GumThreadDetails thread;
-      gpointer storage;
-
-      if (gum_windows_query_thread_details (entry.th32ThreadID, flags, &thread,
-            &storage))
-      {
-        carry_on = func (&thread, user_data);
-        g_free (storage);
-      }
+      carry_on = func (&thread, user_data);
+      g_free (storage);
     }
-
-    entry.dwSize = sizeof (entry);
   }
-  while (carry_on && Thread32Next (snapshot, &entry));
 
-beach:
-  if (snapshot != INVALID_HANDLE_VALUE)
-    CloseHandle (snapshot);
+  VirtualFree (processes, 0, MEM_RELEASE);
+}
+
+static GumSystemProcessInformation *
+gum_windows_query_processes (void)
+{
+  GumQuerySystemInformationFunc query_system_information;
+  ULONG size, required_size;
+  GumSystemProcessInformation * processes;
+  NTSTATUS status;
+
+  query_system_information = gum_get_query_system_information ();
+
+  size = 256 * 1024;
+  required_size = 0;
+  while (TRUE)
+  {
+    processes = VirtualAlloc (NULL, size, MEM_COMMIT | MEM_RESERVE,
+        PAGE_READWRITE);
+    if (processes == NULL)
+      return NULL;
+
+    status = query_system_information (GUM_SYSTEM_QUERY_PROCESS_INFORMATION,
+        processes, size, &required_size);
+    if (status == GUM_STATUS_SUCCESS)
+      return processes;
+
+    VirtualFree (processes, 0, MEM_RELEASE);
+    if (status != GUM_STATUS_INFO_LENGTH_MISMATCH)
+      return NULL;
+
+    size = MAX (size * 2, required_size);
+  }
+}
+
+static const GumSystemProcessInformation *
+gum_windows_find_current_process (const GumSystemProcessInformation * processes)
+{
+  const GumSystemProcessInformation * process = processes;
+  HANDLE current_process_id;
+
+  current_process_id = GUINT_TO_POINTER (GetCurrentProcessId ());
+
+  while (process->unique_process_id != current_process_id)
+  {
+    process = (const GumSystemProcessInformation *)
+        ((const guint8 *) process + process->next_entry_offset);
+  }
+
+  return process;
+}
+
+static const GumSystemThreadInformation *
+gum_windows_find_thread (const GumSystemProcessInformation * process,
+                         GumThreadId thread_id)
+{
+  ULONG i;
+
+  for (i = 0; i != process->number_of_threads; i++)
+  {
+    const GumSystemThreadInformation * thread = &process->threads[i];
+
+    if (GPOINTER_TO_SIZE (thread->client_id.UniqueThread) == thread_id)
+      return thread;
+  }
+
+  return NULL;
 }
 
 static gboolean
-gum_windows_query_thread_details (DWORD thread_id,
+gum_windows_query_thread_details (const GumSystemThreadInformation * info,
                                   GumThreadFlags flags,
                                   GumThreadDetails * thread,
                                   gpointer * storage)
 {
   gboolean success = FALSE;
+  DWORD thread_id;
   HANDLE handle = NULL;
   gchar * name = NULL;
   gboolean resume_still_pending = FALSE;
@@ -346,6 +626,7 @@ gum_windows_query_thread_details (DWORD thread_id,
   memset (thread, 0, sizeof (GumThreadDetails));
   *storage = NULL;
 
+  thread_id = GPOINTER_TO_UINT (info->client_id.UniqueThread);
   thread->id = thread_id;
 
   handle = OpenThread (THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT |
@@ -365,53 +646,34 @@ gum_windows_query_thread_details (DWORD thread_id,
     }
   }
 
-  if ((flags & (GUM_THREAD_FLAGS_STATE | GUM_THREAD_FLAGS_CPU_CONTEXT)) != 0)
+  if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
+  {
+    thread->state = gum_thread_state_from_system_thread (info);
+    thread->flags |= GUM_THREAD_FLAGS_STATE;
+  }
+
+  if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
   {
     if (thread_id == GetCurrentThreadId ())
     {
-      if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
-      {
-        thread->state = GUM_THREAD_RUNNING;
-        thread->flags |= GUM_THREAD_FLAGS_STATE;
-      }
-
-      if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
-      {
-        RtlCaptureContext (&context);
-        gum_windows_parse_context (&context, &thread->cpu_context);
-        thread->flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
-      }
+      RtlCaptureContext (&context);
     }
     else
     {
-      DWORD previous_suspend_count;
-
-      previous_suspend_count = SuspendThread (handle);
-      if (previous_suspend_count == (DWORD) -1)
+      if (SuspendThread (handle) == (DWORD) -1)
         goto beach;
       resume_still_pending = TRUE;
 
-      if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
-      {
-        if (previous_suspend_count == 0)
-          thread->state = GUM_THREAD_RUNNING;
-        else
-          thread->state = GUM_THREAD_STOPPED;
-        thread->flags |= GUM_THREAD_FLAGS_STATE;
-      }
-
-      if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
-      {
-        context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        if (!GetThreadContext (handle, &context))
-          goto beach;
-        gum_windows_parse_context (&context, &thread->cpu_context);
-        thread->flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
-      }
+      context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+      if (!GetThreadContext (handle, &context))
+        goto beach;
 
       ResumeThread (handle);
       resume_still_pending = FALSE;
     }
+
+    gum_windows_parse_context (&context, &thread->cpu_context);
+    thread->flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
   }
 
   if ((flags & GUM_THREAD_FLAGS_ENTRYPOINT_ROUTINE) != 0)
@@ -436,6 +698,32 @@ beach:
     g_free ((gpointer) thread->name);
 
   return success;
+}
+
+static GumThreadState
+gum_thread_state_from_system_thread (const GumSystemThreadInformation * info)
+{
+  switch (info->thread_state)
+  {
+    case GUM_KERNEL_THREAD_READY:
+    case GUM_KERNEL_THREAD_RUNNING:
+    case GUM_KERNEL_THREAD_STANDBY:
+    case GUM_KERNEL_THREAD_TRANSITION:
+    case GUM_KERNEL_THREAD_DEFERRED_READY:
+      return GUM_THREAD_RUNNING;
+    case GUM_KERNEL_THREAD_WAITING:
+      if (info->wait_reason == GUM_WAIT_REASON_SUSPENDED ||
+          info->wait_reason == GUM_WAIT_REASON_WR_SUSPENDED)
+      {
+        return GUM_THREAD_STOPPED;
+      }
+      return GUM_THREAD_WAITING;
+    case GUM_KERNEL_THREAD_INITIALIZED:
+      return GUM_THREAD_WAITING;
+    case GUM_KERNEL_THREAD_TERMINATED:
+    default:
+      return GUM_THREAD_HALTED;
+  }
 }
 
 gboolean
@@ -1147,6 +1435,24 @@ gum_get_query_information_thread (void)
   }
 
   return query_information_thread;
+}
+
+static GumQuerySystemInformationFunc
+gum_get_query_system_information (void)
+{
+  static gsize initialized = FALSE;
+  static GumQuerySystemInformationFunc query_system_information = NULL;
+
+  if (g_once_init_enter (&initialized))
+  {
+    query_system_information = (GumQuerySystemInformationFunc) GetProcAddress (
+        GetModuleHandleW (L"ntdll.dll"),
+        "NtQuerySystemInformation");
+
+    g_once_init_leave (&initialized, TRUE);
+  }
+
+  return query_system_information;
 }
 
 void

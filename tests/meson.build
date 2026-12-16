@@ -72,6 +72,10 @@ if host_os_family == 'windows'
   extra_link_depends += fs.copyfile(symsrv_dll)
 endif
 
+if cc.get_argument_syntax() == 'msvc'
+  extra_link_args += ['/INCREMENTAL:NO']
+endif
+
 if host_os_family == 'darwin'
   symlist = 'gum-tests.symbols'
   extra_link_args += ['-Wl,-exported_symbols_list,' + (meson.current_source_dir() / symlist)]
@@ -128,5 +132,5 @@ endif
 
 test('gum', python,
   args: [files('run.py'), runner.full_path()],
-  timeout: 300,
+  timeout: 400,
 )

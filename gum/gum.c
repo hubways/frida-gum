@@ -41,6 +41,17 @@
 #if defined (HAVE_ARM64) && defined (HAVE_LINUX)
 # include <sys/auxv.h>
 #endif
+#if defined (HAVE_ARM64) && defined (HAVE_FREEBSD)
+# include <sys/auxv.h>
+# include <machine/elf.h>
+#endif
+#if defined (HAVE_ARM) && __ARM_ARCH_ISA_THUMB < 2
+# if defined (HAVE_GETAUXVAL)
+#  include <sys/auxv.h>
+# elif defined (HAVE_QNX)
+#  include <sys/syspage.h>
+# endif
+#endif
 
 #define DEBUG_HEAP_LEAKS 0
 
@@ -866,6 +877,20 @@ gum_do_query_cpu_features (void)
   features |= GUM_CPU_THUMB_INTERWORK;
 #endif
 
+#if __ARM_ARCH_ISA_THUMB >= 2
+  features |= GUM_CPU_THUMB2;
+#elif defined (HAVE_GETAUXVAL)
+  {
+    const gchar * platform = (const gchar *) getauxval (AT_PLATFORM);
+
+    if (platform != NULL && platform[0] == 'v' && atoi (platform + 1) >= 7)
+      features |= GUM_CPU_THUMB2;
+  }
+#elif defined (HAVE_QNX)
+  if ((SYSPAGE_ENTRY (cpuinfo)->flags & ARM_CPU_FLAG_V7) != 0)
+    features |= GUM_CPU_THUMB2;
+#endif
+
 #ifdef __ARM_VFPV2__
   features |= GUM_CPU_VFP2;
 #endif
@@ -971,6 +996,21 @@ gum_do_query_cpu_features (void)
   GumCpuFeatures features = 0;
 
   if ((getauxval (AT_HWCAP) & GUM_HWCAP_PACA) != 0)
+    features |= GUM_CPU_PTRAUTH;
+
+  return features;
+}
+
+#elif defined (HAVE_ARM64) && defined (HAVE_FREEBSD)
+
+static GumCpuFeatures
+gum_do_query_cpu_features (void)
+{
+  GumCpuFeatures features = 0;
+  gulong hwcap = 0;
+
+  elf_aux_info (AT_HWCAP, &hwcap, sizeof (hwcap));
+  if ((hwcap & HWCAP_PACA) != 0)
     features |= GUM_CPU_PTRAUTH;
 
   return features;

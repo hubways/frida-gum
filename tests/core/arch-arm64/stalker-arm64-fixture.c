@@ -10,11 +10,15 @@
 #include "fakeeventsink.h"
 #include "gumarm64writer.h"
 #include "gummemory.h"
+#include "gumstalker-priv.h"
 #include "stalkerdummychannel.h"
 #include "testutil.h"
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef HAVE_WINDOWS
+# include <windows.h>
+#endif
 #ifdef HAVE_LINUX
 # include <glib-unix.h>
 #endif
@@ -34,6 +38,13 @@
     (gum_fake_event_sink_get_nth_event_as_exec (fixture->sink, N)->location)
 
 #define MANY_CALLOUTS_INSN_COUNT 1500
+#define WORKLOAD_THREAD_COUNT 4
+#define WORKLOAD_INPUT_SIZE 16384
+#define TINY_CODE_RANGE_SIZE (2 * 1024 * 1024)
+#define RETURN_SITE_COUNT 16
+#define RETURN_SITE_ITERATIONS 100
+#define INDIRECT_SITE_ITERATIONS 100
+#define INDIRECT_SITE_SETTLING_ROUNDS 3
 
 typedef struct _TestArm64StalkerFixture
 {
@@ -88,6 +99,7 @@ test_arm64_stalker_fixture_setup (TestArm64StalkerFixture * fixture,
                                   gconstpointer data)
 {
   fixture->stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (fixture->stalker);
   fixture->transformer = NULL;
   fixture->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
   fixture->runner_range = gum_module_get_range (gum_process_get_main_module ());
@@ -214,6 +226,7 @@ typedef struct _InvalidationTransformContext InvalidationTransformContext;
 typedef struct _CalloutInvalidationContext CalloutInvalidationContext;
 typedef struct _BranchForcingContext BranchForcingContext;
 typedef struct _InvalidationTarget InvalidationTarget;
+typedef struct _WorkloadThread WorkloadThread;
 
 struct _UnfollowTransformContext
 {
@@ -256,3 +269,99 @@ struct _InvalidationTarget
   StalkerDummyChannel channel;
   volatile gboolean finished;
 };
+
+struct _WorkloadThread
+{
+  GumStalker * stalker;
+  GumFakeEventSink * sink;
+  GumMemoryRange input;
+
+  GThread * thread;
+  GumThreadId thread_id;
+  StalkerDummyChannel channel;
+  guint32 checksum;
+};
+
+typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
+    guint32 preset, gconstpointer allocator, guint32 * checksum);
+typedef guint (* ReturnSiteFunc) (guint n);
+typedef enum _TestWaitKind TestWaitKind;
+typedef struct _WaitLoop WaitLoop;
+
+enum _TestWaitKind
+{
+  TEST_WAIT_NONE,
+  TEST_WAIT_READ,
+  TEST_WAIT_SLEEP,
+  TEST_WAIT_CONDITION
+};
+
+struct _WaitLoop
+{
+  TestWaitKind kind;
+  volatile GumThreadId thread_id;
+  volatile gboolean stop;
+  volatile guint iterations;
+#ifdef HAVE_WINDOWS
+  HANDLE pipe_handles[2];
+#else
+  gint pipe_fds[2];
+#endif
+  GMutex mutex;
+  GCond cond;
+  guint wakeups;
+};
+
+struct _GumTestStalkerObserver
+{
+  GObject parent;
+
+  guint64 total;
+
+  gconstpointer backpatch_target;
+  guint n_backpatches_to_target;
+
+  const GumMemoryRange * backpatch_range;
+  guint n_links_within_range;
+
+  guint64 n_call_regs;
+  guint64 n_rets;
+  guint64 n_jmp_regs;
+  guint64 n_static_branches;
+
+  guint8 * recorded_backpatches;
+  gsize recorded_size;
+};
+
+#define GUM_TYPE_TEST_STALKER_OBSERVER (gum_test_stalker_observer_get_type ())
+G_DECLARE_FINAL_TYPE (GumTestStalkerObserver, gum_test_stalker_observer, GUM,
+                      TEST_STALKER_OBSERVER, GObject)
+
+GumMemoryRange make_workload_input (
+    const GumMemoryRange * runner_range);
+guint32 compress_and_checksum (const GumMemoryRange * input);
+guint32 compress_with_preset (const GumMemoryRange * input,
+    guint32 preset);
+WorkloadCompressFunc get_workload_compress_func (void);
+gboolean skip_if_stores_are_private (void);
+guint cache_workload (guint n);
+guint cache_workload_leaf (guint x);
+guint cache_workload_rejected (guint x);
+guint cache_workload_uncacheable (guint x);
+GumStalkerTransformer * make_counting_transformer (
+    guint * n_transforms, gboolean cacheable);
+void wait_loop_init (WaitLoop * self, TestWaitKind kind);
+void wait_loop_clear (WaitLoop * self);
+void wait_loop_wake (WaitLoop * self);
+void wait_loop_wait (WaitLoop * self);
+guint64 count_slow_paths (ReturnSiteFunc func, guint n,
+    const volatile guint64 * counter, guint * result);
+void pretend_workload (const GumMemoryRange * runner_range);
+gdouble measure_cold_workload (const GumMemoryRange * runner_range,
+    GumEventSink * sink);
+gdouble measure_cold_workload_with_cache (
+    const GumMemoryRange * runner_range, GumEventSink * sink,
+    const gchar * cache_dir);
+gchar * run_test_helper (const gchar * test_path, gchar ** envp);
+
+extern GumStalkerCacheLoadMode cache_load_mode;

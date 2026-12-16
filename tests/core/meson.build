@@ -32,6 +32,16 @@ core_sources = [
 ]
 
 core_c_args = []
+core_objc_args = []
+
+if cc.get_argument_syntax() == 'msvc'
+  core_c_args += '/Gy-'
+endif
+
+if cc.has_argument('-mno-outline')
+  core_c_args += '-mno-outline'
+  core_objc_args += '-mno-outline'
+endif
 
 if host_os_family in ['windows', 'darwin', 'linux']
   core_sources += 'mapper.c'
@@ -71,6 +81,7 @@ if host_arch in ['x86', 'x86_64']
   core_sources += [
     'arch-x86' / 'x86reader.c',
     'arch-x86' / 'stalker-x86.c',
+    'stalker-cache.c',
   ]
   if host_os == 'macos'
     core_sources += [
@@ -84,6 +95,8 @@ if host_arch == 'arm'
     'arch-arm' / 'armreader.c',
     'arch-arm' / 'interceptor-arm.c',
     'arch-arm' / 'stalker-arm.c',
+    'arch-arm' / 'thumbreader.c',
+    'stalker-cache.c',
   ]
 endif
 
@@ -92,6 +105,7 @@ if host_arch == 'arm64'
     'arch-arm64' / 'arm64reader.c',
     'arch-arm64' / 'interceptor-arm64.c',
     'arch-arm64' / 'stalker-arm64.c',
+    'stalker-cache.c',
   ]
   if host_os_family == 'darwin'
     core_sources += [
@@ -128,6 +142,7 @@ endif
 
 gum_tests_core = static_library('gum-tests-core', core_sources,
   c_args: core_c_args,
+  objc_args: core_objc_args,
   include_directories: test_incdirs,
   dependencies: [gum_dep, lzma_dep],
   link_with: core_link_with,

@@ -66,6 +66,8 @@ static gboolean gum_arm64_relocator_touches_reg_before (
     GumArm64Relocator * self, arm64_reg reg, guint position);
 static void gum_arm64_relocator_analyze_liveness (GumArm64Relocator * self,
     GumAddress pc, guint64 regs, guint64 * dead, guint64 * live);
+static void gum_arm64_relocator_compute_scannable_range (
+    GumArm64Relocator * self, GumMemoryRange * range);
 static void gum_arm64_relocator_describe_gpr_access (GumArm64Relocator * self,
     const cs_insn * insn, guint64 * read, guint64 * written);
 static gboolean gum_arm64_relocator_insn_is_trap (const cs_insn * insn);
@@ -203,6 +205,7 @@ gum_arm64_relocator_reset (GumArm64Relocator * relocator,
   relocator->scratch_reg = ARM64_REG_X16;
   relocator->code_range.base_address = 0;
   relocator->code_range.size = 0;
+  relocator->addressing = GUM_ARM64_ADDRESSING_RELATIVE;
 }
 
 void
@@ -890,10 +893,13 @@ gum_arm64_relocator_analyze_liveness (GumArm64Relocator * self,
                                       guint64 * dead,
                                       guint64 * live)
 {
+  GumMemoryRange scannable;
   GumLivenessPath paths[GUM_MAX_LIVENESS_PATH_COUNT];
   guint num_paths, budget;
   guint64 unknown;
   cs_insn * insn;
+
+  gum_arm64_relocator_compute_scannable_range (self, &scannable);
 
   *live = 0;
   unknown = 0;
@@ -920,6 +926,9 @@ gum_arm64_relocator_analyze_liveness (GumArm64Relocator * self,
       if (budget == 0)
         break;
       budget--;
+
+      if (!GUM_MEMORY_RANGE_INCLUDES (&scannable, path.pc))
+        break;
 
       size = 4;
       code = gum_arm64_relocator_peek_code (self, path.pc, &size);
@@ -986,6 +995,27 @@ gum_arm64_relocator_analyze_liveness (GumArm64Relocator * self,
   cs_free (insn, 1);
 
   *dead = regs & ~*live & ~unknown;
+}
+
+static void
+gum_arm64_relocator_compute_scannable_range (GumArm64Relocator * self,
+                                             GumMemoryRange * range)
+{
+  GumAddress page_mask, first_page, end_page;
+
+  if (self->code_range.size != 0)
+  {
+    *range = self->code_range;
+    return;
+  }
+
+  page_mask = gum_query_page_size () - 1;
+  first_page = GUM_ADDRESS (self->input_start) & ~page_mask;
+  end_page = (GUM_ADDRESS (self->input_cur) + page_mask) & ~page_mask;
+
+  range->base_address = self->input_pc - GUM_ADDRESS (self->input_cur) +
+      first_page;
+  range->size = end_page - first_page;
 }
 
 static void
@@ -1218,6 +1248,7 @@ gum_arm64_relocator_rewrite_ldr (GumArm64Relocator * self,
       (dst->reg >= ARM64_REG_Q0 && dst->reg <= ARM64_REG_Q31);
 
   if (insn_id == ARM64_INS_LDR && !dst_reg_is_fp_or_simd &&
+      self->addressing == GUM_ARM64_ADDRESSING_RELATIVE &&
       (gum_arm64_writer_put_ldr_reg_u64_ptr (ctx->output, dst->reg, src->imm) ||
        gum_arm64_writer_put_ldr_reg_u32_ptr (ctx->output, dst->reg, src->imm)))
   {
@@ -1270,20 +1301,23 @@ gum_arm64_relocator_rewrite_adr (GumArm64Relocator * self,
 
   g_assert (label->type == ARM64_OP_IMM);
 
-  if (ctx->insn->id == ARM64_INS_ADRP)
+  if (self->addressing == GUM_ARM64_ADDRESSING_RELATIVE)
   {
-    if (gum_arm64_writer_put_adrp_reg_address (ctx->output, dst->reg,
-        label->imm))
+    if (ctx->insn->id == ARM64_INS_ADRP)
     {
+      if (gum_arm64_writer_put_adrp_reg_address (ctx->output, dst->reg,
+          label->imm))
+      {
+        return TRUE;
+      }
+    }
+    else if (gum_arm64_writer_put_adrp_reg_address (ctx->output, dst->reg,
+        label->imm & ~G_GUINT64_CONSTANT (0xfff)))
+    {
+      gum_arm64_writer_put_add_reg_reg_imm (ctx->output, dst->reg, dst->reg,
+          label->imm & 0xfff);
       return TRUE;
     }
-  }
-  else if (gum_arm64_writer_put_adrp_reg_address (ctx->output, dst->reg,
-      label->imm & ~G_GUINT64_CONSTANT (0xfff)))
-  {
-    gum_arm64_writer_put_add_reg_reg_imm (ctx->output, dst->reg, dst->reg,
-        label->imm & 0xfff);
-    return TRUE;
   }
 
   gum_arm64_writer_put_ldr_reg_address (ctx->output, dst->reg, label->imm);
@@ -1327,8 +1361,11 @@ gum_arm64_relocator_rewrite_bl (GumArm64Relocator * self,
 {
   const cs_arm64_op * target = &ctx->detail->operands[0];
 
-  if (gum_arm64_writer_put_bl_imm (ctx->output, target->imm))
+  if (self->addressing == GUM_ARM64_ADDRESSING_RELATIVE &&
+      gum_arm64_writer_put_bl_imm (ctx->output, target->imm))
+  {
     return TRUE;
+  }
 
   gum_arm64_writer_put_ldr_reg_address (ctx->output, ARM64_REG_LR,
       gum_arm64_writer_sign (ctx->output, target->imm));
@@ -1400,7 +1437,8 @@ gum_arm64_relocator_put_exit (GumArm64Relocator * self,
   GumArm64Writer * cw = ctx->output;
   arm64_reg reg;
 
-  if (gum_arm64_writer_can_branch_directly_between (cw, cw->pc, target))
+  if (self->addressing == GUM_ARM64_ADDRESSING_RELATIVE &&
+      gum_arm64_writer_can_branch_directly_between (cw, cw->pc, target))
   {
     gum_arm64_writer_put_b_imm (cw, target);
     return;

@@ -220,6 +220,9 @@ main (gint argc, gchar * argv[])
   TESTLIST_REGISTER (thumbwriter);
   if (cs_support (CS_ARCH_ARM))
     TESTLIST_REGISTER (thumbrelocator);
+#ifdef HAVE_ARM
+  TESTLIST_REGISTER (thumbreader);
+#endif
   TESTLIST_REGISTER (arm64writer);
   if (cs_support (CS_ARCH_ARM64))
     TESTLIST_REGISTER (arm64relocator);
@@ -262,6 +265,9 @@ main (gint argc, gchar * argv[])
   {
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
     TESTLIST_REGISTER (stalker);
+#endif
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
+    TESTLIST_REGISTER (stalker_cache);
 #endif
 #ifdef HAVE_MACOS
     TESTLIST_REGISTER (stalker_macos);

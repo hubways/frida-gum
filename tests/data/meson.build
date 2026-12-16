@@ -84,12 +84,21 @@ if host_os_family != 'windows'
     name_prefix: '',
   )
 
-  nonzero_vaddr_link_arg = '-Wl,-Ttext-segment=0x400000'
-  if host_os == 'linux' and cc.has_link_argument(nonzero_vaddr_link_arg)
+  if host_os == 'freebsd'
+    nonzero_vaddr = '0x40000000'
+  else
+    nonzero_vaddr = '0x400000'
+  endif
+  nonzero_vaddr_link_args = cc.first_supported_link_argument(
+    '-Wl,-Ttext-segment=' + nonzero_vaddr,
+    '-Wl,--image-base=' + nonzero_vaddr,
+  )
+  if ((host_os in ['linux', 'freebsd'] or host_os_family == 'qnx') and
+      nonzero_vaddr_link_args.length() > 0)
     shared_module('module-registry-target-nonzero-vaddr',
       'module-registry-target.c',
       name_prefix: '',
-      link_args: nonzero_vaddr_link_arg,
+      link_args: nonzero_vaddr_link_args,
     )
   endif
 else
@@ -117,8 +126,48 @@ if host_os_family == 'linux'
   )
 endif
 
+if cc.get_argument_syntax() == 'msvc'
+  stalker_cache_target_link_args = '/DEBUG:NONE'
+elif host_os_family == 'windows'
+  stalker_cache_target_link_args = '-Wl,--strip-debug'
+elif host_os_family in ['linux', 'freebsd', 'qnx']
+  stalker_cache_target_link_args = '-Wl,--build-id=none'
+endif
+shared_module('stalker-cache-target', 'stalker-cache-target.c',
+  name_prefix: '',
+)
+if host_os_family in ['windows', 'linux', 'freebsd', 'qnx']
+  shared_module('stalker-cache-target-without-build-id',
+    'stalker-cache-target.c',
+    name_prefix: '',
+    link_args: stalker_cache_target_link_args,
+  )
+endif
+
+if host_os_family == 'freebsd' and not host_is_prospero
+  shared_module('stalker-static-tls', 'stalker-static-tls.c',
+    name_prefix: '',
+    c_args: '-DSTALKER_STATIC_TLS_SIZE=64',
+  )
+  shared_module('stalker-static-tls-filler', 'stalker-static-tls.c',
+    name_prefix: '',
+    c_args: '-DSTALKER_STATIC_TLS_SIZE=112',
+  )
+endif
+
 shared_module('module-observer-target', 'module-observer-target.c',
   name_prefix: '',
+)
+
+if host_os_family == 'darwin'
+  shared_module('symbolutil-target', 'symbolutil-target.c',
+    name_prefix: '',
+  )
+endif
+
+shared_module('stalker-workload', 'stalker-workload.c',
+  name_prefix: '',
+  dependencies: [lzma_dep],
 )
 
 if host_os_family == 'windows'
